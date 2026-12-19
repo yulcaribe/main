@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/runtime_storage.php';
+
 // These browser-origin checks are defence in depth, not client authentication.
 function ycRejectRequest(int $status, string $message): never {
     http_response_code($status);
@@ -611,19 +613,78 @@ function addExact(array &$where, array &$params, string $column, string $key, st
     if ($value !== '') {$where[] = "$column=:$key";$params[$key] = $value;}
 }
 
+// List-only synchronization metadata and reusable verified references.
+function listSyncInfo(PDO $pdo): array {
+    $stmt=$pdo->query("SELECT last_full_load,last_successful_sync,last_error,updated_at FROM notam_sync_state WHERE source='FAA_NMS' AND environment='production' LIMIT 1");
+    $state=$stmt->fetch(PDO::FETCH_ASSOC)?:[];
+    $cron=ycReadNmsState('production')??[];
+    $baseline=$state['last_full_load']??null;$last=$state['last_successful_sync']??null;
+    $stamp=is_string($last)&&$last!==''?strtotime($last.' UTC'):false;
+    $age=$stamp===false?null:max(0,time()-$stamp);
+    $mode=(string)($cron['mode']??'');
+    $loading=in_array($mode,['initial-download','initial-load','recovery-full-load'],true)&&empty($cron['complete']);
+    $cronStamp=isset($cron['updatedAt'])?strtotime((string)$cron['updatedAt']):false;
+    $cronAge=$cronStamp===false?null:max(0,time()-$cronStamp);
+    if((($cron['ok']??null)===false&&empty($cron['rateLimitedLocally']))||($cron['skipped']??0)>0)$status='error';
+    elseif($loading&&$cronAge!==null&&$cronAge<=900)$status=$baseline?'recovering':'initializing';
+    elseif(!empty($state['last_error']))$status='error';
+    elseif(!$baseline)$status=$loading?'stale':'not-initialized';
+    elseif($loading)$status='stale';
+    elseif($age===null||$cronAge===null)$status='unknown';
+    elseif($age>900||$cronAge>900)$status='stale';
+    elseif(!empty($cron['running']))$status='syncing';
+    elseif(($cron['ok']??null)!==true&&empty($cron['rateLimitedLocally']))$status='unknown';
+    else $status='ready';
+    return ['status'=>$status,'ready'=>$status==='ready','baselineUtc'=>$baseline,'lastSuccessfulSyncUtc'=>$last,'ageSeconds'=>$age,
+        'revision'=>hash('sha256',json_encode([$baseline,$last,$state['updated_at']??null,$cron['updatedAt']??null],JSON_THROW_ON_ERROR))];
+}
+function listReferenceBundle(PDO $pdo,DateTimeImmutable $at,array $sync): array {
+    $when=$at->getTimestamp();$cacheable=($sync['ready']??false)===true&&abs(time()-$when)<=900;$path=null;
+    if($cacheable){
+        try{
+            $path=ycRuntimeStatePath('notam_list_reference_v1.json');
+            $cached=ycRuntimeReadJson($path,16777216);
+            if(is_array($cached)&&($cached['revision']??null)===$sync['revision']&&is_int($cached['from']??null)&&is_int($cached['until']??null)
+                &&$when>=$cached['from']&&$when<$cached['until']&&is_array($cached['bundle']['replacement']??null)
+                &&is_array($cached['bundle']['cancellation']??null)&&is_array($cached['bundle']['diagnostics']??null))return $cached['bundle'];
+        }catch(Throwable){$path=null;}
+    }
+    $bundle=referenceBundle($pdo,$at);
+    if($cacheable&&$path!==null){
+        try{
+            // Never reuse across a new effective event or an uncertain issuance boundary.
+            $until=$when+300;
+            if(!empty($bundle['diagnostics']['reasons']['chronology_invalid']))$until=$when+1;
+            else{
+                $next=$pdo->prepare("SELECT MIN(COALESCE(effective_start,last_updated)) FROM notams WHERE source='FAA_NMS' AND environment='production' AND notam_type IN ('R','C') AND COALESCE(effective_start,last_updated)>:at");
+                $next->execute(['at'=>$at->format('Y-m-d H:i:s')]);$boundary=$next->fetchColumn();
+                if(is_string($boundary)&&($ts=strtotime($boundary.' UTC'))!==false)$until=min($until,$ts);
+            }
+            $value=['revision'=>$sync['revision'],'from'=>$when,'until'=>$until,'bundle'=>['replacement'=>$bundle['replacement'],'cancellation'=>$bundle['cancellation'],'diagnostics'=>$bundle['diagnostics']]];
+            $encoded=json_encode($value,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE);
+            if(strlen($encoded)<16777216)ycRuntimeWriteJson($path,$value);
+        }catch(Throwable){}
+    }
+    return $bundle;
+}
+function listReferenceSummary(array $bundle):array{$summary=$bundle['diagnostics'];unset($summary['items']);return ['scope'=>'dataset']+$summary;}
+function listReadSnapshot(PDO $pdo):void{
+    if(!$pdo->inTransaction()){$pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');$pdo->beginTransaction();}
+}
+
 function listAction(PDO $pdo): never {
     $at = utc($_GET['at'] ?? '');
+    listReadSnapshot($pdo);$sync=listSyncInfo($pdo);$compact=($_GET['compact']??'0')==='1';
     $state = strtolower((string)($_GET['state'] ?? 'valid'));
     if (!in_array($state,['valid','future','expired','cancelled','replaced','all'],true)) out(400,['ok'=>false,'error'=>'Geçersiz state.']);
     $pageRaw = $_GET['page'] ?? '1';
     if (!preg_match('/^[1-9][0-9]{0,6}$/D',$pageRaw)) out(400,['ok'=>false,'error'=>'Geçersiz sayfa.']);
     $page = (int)$pageRaw;
-    $limit = max(1, min(200, (int)($_GET['limit'] ?? 50)));
+    $limit = max(1, min(200, (int)($_GET['limit'] ?? ($compact?25:50))));
     $where = ["n.source='FAA_NMS'", "n.environment='production'"];
     $params = [];
     $time = $at->format('Y-m-d H:i:s');
-    $replacements=replacementIndex($pdo,$at);
-    $cancellations=cancellationIndex($pdo,$at);
+    $bundle=listReferenceBundle($pdo,$at,$sync);$replacements=$bundle['replacement'];$cancellations=$bundle['cancellation'];$referenceSummary=listReferenceSummary($bundle);
 
     if ($state === 'valid') {
         $where[] = "UPPER(COALESCE(n.notam_type,''))<>'C'";
@@ -638,40 +699,50 @@ function listAction(PDO $pdo): never {
         $where[] = "UPPER(COALESCE(n.notam_type,''))<>'C'";$where[] = "UPPER(COALESCE(n.effective_end_raw,''))<>'PERM'";$where[] = 'n.effective_end<:at_end';$params['at_end'] = $time;
         addIndexExclusion($replacements,$where,$params,'repl');addIndexExclusion($cancellations,$where,$params,'cancel');
     } elseif ($state === 'cancelled') {
-        if(!addIndexOnly($cancellations,$where,$params,'only_cancel')) out(200,['ok'=>true,'source'=>'FAA NMS','state'=>$state,'atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'referenceResolution'=>referenceSummary($pdo,$at),'items'=>[],'paging'=>['page'=>1,'limit'=>$limit,'returned'=>0,'total'=>0,'pages'=>0,'hasPrevious'=>false,'hasNext'=>false]]);
+        if(!addIndexOnly($cancellations,$where,$params,'only_cancel')) out(200,['ok'=>true,'source'=>'FAA NMS','state'=>$state,'atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'dataStatus'=>$sync,'referenceResolution'=>$referenceSummary,'items'=>[],'paging'=>['page'=>1,'limit'=>$limit,'returned'=>0,'total'=>0,'pages'=>0,'hasPrevious'=>false,'hasNext'=>false]]);
     } elseif ($state === 'replaced') {
-        if(!addIndexOnly($replacements,$where,$params,'only_repl')) out(200,['ok'=>true,'source'=>'FAA NMS','state'=>$state,'atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'referenceResolution'=>referenceSummary($pdo,$at),'items'=>[],'paging'=>['page'=>1,'limit'=>$limit,'returned'=>0,'total'=>0,'pages'=>0,'hasPrevious'=>false,'hasNext'=>false]]);
+        if(!addIndexOnly($replacements,$where,$params,'only_repl')) out(200,['ok'=>true,'source'=>'FAA NMS','state'=>$state,'atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'dataStatus'=>$sync,'referenceResolution'=>$referenceSummary,'items'=>[],'paging'=>['page'=>1,'limit'=>$limit,'returned'=>0,'total'=>0,'pages'=>0,'hasPrevious'=>false,'hasNext'=>false]]);
     }
 
-    addExact($where,$params,"UPPER(COALESCE(n.affected_fir,''))",'fir',(string)($_GET['fir'] ?? ''),'/^[A-Z0-9]{4}$/');
-    addExact($where,$params,"UPPER(COALESCE(n.notam_type,''))",'type',(string)($_GET['type'] ?? ''),'/^[A-Z]{1,4}$/');
-    addExact($where,$params,"UPPER(COALESCE(n.classification,''))",'classification',(string)($_GET['classification'] ?? ''),'/^[A-Z0-9_ -]{1,40}$/');
-    addExact($where,$params,"UPPER(COALESCE(n.scope,''))",'scope',(string)($_GET['scope'] ?? ''),'/^[A-Z]{1,8}$/');
-    addExact($where,$params,"UPPER(COALESCE(n.traffic,''))",'traffic',(string)($_GET['traffic'] ?? ''),'/^[A-Z]{1,8}$/');
-    addExact($where,$params,"UPPER(COALESCE(n.purpose,''))",'purpose',(string)($_GET['purpose'] ?? ''),'/^[A-Z]{1,12}$/');
-    addExact($where,$params,"UPPER(COALESCE(n.selection_code,''))",'selection',(string)($_GET['selection_code'] ?? ''),'/^[A-Z0-9]{1,12}$/');
+    addExact($where,$params,"n.affected_fir",'fir',(string)($_GET['fir'] ?? ''),'/^[A-Z0-9]{4}$/');
+    addExact($where,$params,"n.notam_type",'type',(string)($_GET['type'] ?? ''),'/^[A-Z]{1,4}$/');
+    addExact($where,$params,"n.classification",'classification',(string)($_GET['classification'] ?? ''),'/^[A-Z0-9_ -]{1,40}$/');
+    addExact($where,$params,"n.scope",'scope',(string)($_GET['scope'] ?? ''),'/^[A-Z]{1,8}$/');
+    addExact($where,$params,"n.traffic",'traffic',(string)($_GET['traffic'] ?? ''),'/^[A-Z]{1,8}$/');
+    addExact($where,$params,"n.purpose",'purpose',(string)($_GET['purpose'] ?? ''),'/^[A-Z]{1,12}$/');
+    addExact($where,$params,"n.selection_code",'selection',(string)($_GET['selection_code'] ?? ''),'/^[A-Z0-9]{1,12}$/');
 
     $icao = strtoupper(trim((string)($_GET['icao'] ?? '')));
     if ($icao!=='' && !preg_match('/^[A-Z0-9]{4}$/D',$icao)) out(400,['ok'=>false,'error'=>'Geçersiz ICAO.']);
-    if (preg_match('/^[A-Z0-9]{4}$/', $icao)) {$where[] = "(UPPER(COALESCE(n.icao_location,''))=:icao OR UPPER(COALESCE(n.location,''))=:location)";$params['icao'] = $icao;$params['location'] = $icao;}
+    if (preg_match('/^[A-Z0-9]{4}$/', $icao)) {$where[] = "(n.icao_location=:icao OR n.location=:location)";$params['icao'] = $icao;$params['location'] = $icao;}
     $q = trim((string)($_GET['q'] ?? ''));
     if (strlen($q)>200) out(400,['ok'=>false,'error'=>'Arama en fazla 200 bayt olabilir.']);
-    if ($q !== '') {$where[] = '(n.nms_id LIKE :q1 ESCAPE \'!\' OR n.notam_text LIKE :q2 ESCAPE \'!\')';$params['q1'] = $params['q2'] = '%' . strtr($q,['!'=>'!!','%'=>'!%','_'=>'!_']) . '%';}
+    if($q!==''){
+        $parts=["n.nms_id LIKE :q1 ESCAPE '!'","n.notam_text LIKE :q2 ESCAPE '!'","n.number LIKE :q3 ESCAPE '!'"];
+        $params['q1']=$params['q2']=$params['q3']='%'.strtr($q,['!'=>'!!','%'=>'!%','_'=>'!_']).'%';
+        if(preg_match('/^([A-Z])([0-9]{4})\/([0-9]{2})$/D',strtoupper($q),$m)){
+            $parts[]="(n.series=:qs AND n.number IN (:qn,:qny,:qsn,:qsny) AND (n.year=:qy4 OR n.year=:qy2 OR (n.year IS NULL AND n.number IN (:qny2,:qsny2))))";
+            $params+=['qs'=>$m[1],'qn'=>$m[2],'qny'=>$m[2].'/'.$m[3],'qsn'=>$m[1].$m[2],'qsny'=>strtoupper($q),'qy4'=>2000+(int)$m[3],'qy2'=>(int)$m[3],'qny2'=>$m[2].'/'.$m[3],'qsny2'=>strtoupper($q)];
+        }
+        $where[]='('.implode(' OR ',$parts).')';
+    }
 
     $whereSql = implode(' AND ', $where);
-    $count = $pdo->prepare('SELECT COUNT(*) FROM notams n WHERE ' . $whereSql);$count->execute($params);$total = (int)$count->fetchColumn();
-    $page = min($page, max(1, (int)ceil($total / $limit)));
+    $total=null;
+    if(!$compact){$count=$pdo->prepare('SELECT COUNT(*) FROM notams n WHERE '.$whereSql);$count->execute($params);$total=(int)$count->fetchColumn();$page=min($page,max(1,(int)ceil($total/$limit)));}
     $offset = ($page - 1) * $limit;
-    $order = match ((string)($_GET['sort'] ?? 'updated_desc')) {'start_asc' => 'n.effective_start ASC','start_desc' => 'n.effective_start DESC','ident' => 'n.series,n.number',default => 'n.last_updated DESC'};
-    $stmt = $pdo->prepare('SELECT ' . columns(true,false) . ' FROM notams n WHERE ' . $whereSql . ' ORDER BY ' . $order . ' LIMIT ' . $limit . ' OFFSET ' . $offset);$stmt->execute($params);
-    $items = [];
-    while ($row = $stmt->fetch()) {
-        $entry = item($row, true);$entry['temporalState'] = temporalState($row, $at, $replacements, $cancellations);
+    $order = match ((string)($_GET['sort'] ?? 'updated_desc')) {'start_asc' => 'n.effective_start ASC,n.nms_id ASC','start_desc' => 'n.effective_start DESC,n.nms_id DESC','ident' => 'n.series,n.number,n.year,n.nms_id',default => 'n.last_updated DESC,n.nms_id DESC'};
+    $select=$compact?columns(false,false).',LEFT(n.notam_text,220) AS notam_text,CHAR_LENGTH(n.notam_text)>220 AS text_truncated':columns(true,false);
+    $stmt=$pdo->prepare('SELECT '.$select.' FROM notams n WHERE '.$whereSql.' ORDER BY '.$order.' LIMIT '.($limit+($compact?1:0)).' OFFSET '.$offset);$stmt->execute($params);
+    $items=[];$hasNext=false;
+    while($row=$stmt->fetch()){
+        if($compact&&count($items)===$limit){$hasNext=true;break;}
+        $entry = item($row, true);if($compact)$entry['textTruncated']=(bool)($row['text_truncated']??false);$entry['temporalState'] = temporalState($row, $at, $replacements, $cancellations);
         $activity=scheduleActivity($row,$at);$entry['activityState']=$activity['state'];$entry['activityActive']=$activity['active'];$entry['scheduleInterpreted']=$activity['parsed'];
         $id=(string)$row['nms_id'];if(isset($replacements[$id])) $entry['replacedBy']=$replacements[$id];if(isset($cancellations[$id])) $entry['cancelledBy']=$cancellations[$id];$items[] = $entry;
     }
-    $pages = $total > 0 ? (int)ceil($total / $limit) : 0;
-    out(200, ['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','state'=>$state,'atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'referenceResolution'=>referenceSummary($pdo,$at),'items'=>$items,'paging'=>['page'=>$page,'limit'=>$limit,'returned'=>count($items),'total'=>$total,'pages'=>$pages,'hasPrevious'=>$page>1,'hasNext'=>$page<$pages]]);
+    $pages=$total===null?null:($total>0?(int)ceil($total/$limit):0);
+    out(200, ['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','state'=>$state,'atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'dataStatus'=>$sync,'referenceResolution'=>$referenceSummary,'items'=>$items,'paging'=>['page'=>$page,'limit'=>$limit,'returned'=>count($items),'total'=>$total,'pages'=>$pages,'hasPrevious'=>$page>1,'hasNext'=>$compact?$hasNext:$page<$pages]]);
 }
 
 function filtersAction(PDO $pdo): never {
@@ -684,13 +755,13 @@ function filtersAction(PDO $pdo): never {
 }
 
 function detailAction(PDO $pdo): never {
-    $id = trim((string)($_GET['id'] ?? ''));$at=utc($_GET['at'] ?? '');
+    $id = trim((string)($_GET['id'] ?? ''));$at=utc($_GET['at'] ?? '');listReadSnapshot($pdo);$sync=listSyncInfo($pdo);
     $stmt = $pdo->prepare('SELECT ' . columns(true,false) . " FROM notams n WHERE n.source='FAA_NMS' AND n.environment='production' AND n.nms_id=:id LIMIT 1");$stmt->execute(['id'=>$id]);$row = $stmt->fetch();
     if (!$row) out(404, ['ok'=>false,'error'=>'NOTAM bulunamadı.']);
-    $replacements=replacementIndex($pdo,$at);$cancellations=cancellationIndex($pdo,$at);$entry=item($row,true);$entry['temporalState']=temporalState($row,$at,$replacements,$cancellations);
+    $bundle=listReferenceBundle($pdo,$at,$sync);$replacements=$bundle['replacement'];$cancellations=$bundle['cancellation'];$entry=item($row,true);$entry['temporalState']=temporalState($row,$at,$replacements,$cancellations);
     $activity=scheduleActivity($row,$at);$entry['activityState']=$activity['state'];$entry['activityActive']=$activity['active'];$entry['scheduleInterpreted']=$activity['parsed'];
     if(isset($replacements[$id]))$entry['replacedBy']=$replacements[$id];if(isset($cancellations[$id]))$entry['cancelledBy']=$cancellations[$id];
-    out(200, ['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'referenceResolution'=>referenceSummary($pdo,$at),'notam'=>$entry]);
+    out(200, ['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'dataStatus'=>$sync,'referenceResolution'=>listReferenceSummary($bundle),'notam'=>$entry]);
 }
 
 function normalizeLon(float $lon): float {

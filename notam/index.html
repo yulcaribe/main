@@ -37,6 +37,10 @@
         <label><span>FIR</span><input id="f-fir" maxlength="4" placeholder="LTAA"></label>
         <label><span>Zaman durumu</span><select id="f-state"><option value="valid">Geçerli</option><option value="future">Gelecek</option><option value="expired">Geçmiş</option><option value="cancelled">İptal</option><option value="replaced">Değiştirildi</option><option value="all">Tümü</option></select></label>
         <label><span>UTC</span><input id="f-at" type="datetime-local" step="60"></label>
+      </div>
+      <details class="plain-block">
+        <summary class="plain-block-head"><strong>Gelişmiş filtreler</strong></summary>
+        <div class="filter-grid">
         <label><span>Tip</span><select id="f-type"><option value="">Tümü</option></select></label>
         <label><span>Classification</span><select id="f-classification"><option value="">Tümü</option></select></label>
         <label><span>Scope</span><select id="f-scope"><option value="">Tümü</option></select></label>
@@ -44,8 +48,9 @@
         <label><span>Purpose</span><input id="f-purpose" maxlength="12" placeholder="NBOM"></label>
         <label><span>Q / Selection</span><input id="f-selection" maxlength="12" placeholder="QMRLC"></label>
         <label><span>Sıralama</span><select id="f-sort"><option value="updated_desc">Son güncellenen</option><option value="start_desc">Başlangıç yeni → eski</option><option value="start_asc">Başlangıç eski → yeni</option><option value="ident">NOTAM numarası</option></select></label>
-        <label><span>Sayfa boyutu</span><select id="f-limit"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option><option value="200">200</option></select></label>
-      </div>
+        <label><span>Sayfa boyutu</span><select id="f-limit"><option value="25" selected>25</option><option value="50">50</option><option value="100">100</option><option value="200">200</option></select></label>
+        </div>
+      </details>
 
       <div class="filter-actions">
         <button id="apply" type="button">Filtrele</button>
@@ -73,6 +78,6 @@
     <a href="/notam/" data-nav="notam" aria-current="page">NOTAM</a>
   </nav>
 
-  <script src="/app.js?v=2" defer></script>
+  <script src="/app.js?v=4" defer></script>
 </body>
 </html>

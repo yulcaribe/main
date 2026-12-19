@@ -355,30 +355,69 @@
     }
 
     function params(targetPage = currentPage) {
-      const q = new URLSearchParams({action:"list",state:fields.state?.value || "valid",at:selectedAtIso(),page:String(targetPage),limit:fields.limit?.value || "50",sort:fields.sort?.value || "updated_desc",include_text:"1"});
+      const q = new URLSearchParams({action:"list",state:fields.state?.value || "valid",at:selectedAtIso(),page:String(targetPage),limit:fields.limit?.value || "25",sort:fields.sort?.value || "updated_desc",compact:"1"});
       const optional = {q:fields.q?.value.trim(),icao:fields.icao?.value.trim().toUpperCase(),fir:fields.fir?.value.trim().toUpperCase(),type:fields.type?.value,classification:fields.classification?.value,scope:fields.scope?.value,traffic:fields.traffic?.value,purpose:fields.purpose?.value.trim().toUpperCase(),selection_code:fields.selection?.value.trim().toUpperCase()};
       Object.entries(optional).forEach(([key,value]) => { if (value) q.set(key,value); });
       return q;
     }
 
+    function fillNotamDetail(card,item) {
+      const state = item.temporalState || item.status || "valid";
+      const stateClass = state === "replaced" ? "cancelled" : state;
+      const limitText = [item.lowerLimit,item.upperLimit].filter(Boolean).join(" → ") || (item.minimumFl != null || item.maximumFl != null ? `FL ${item.minimumFl ?? "?"} → ${item.maximumFl ?? "?"}` : "Dikey limit belirtilmemiş");
+      const isPerm = String(item.effectiveEndRaw || "").trim().toUpperCase() === "PERM";
+      const endText = isPerm ? "PERM" : `${fmt(item.effectiveEnd)}${item.estimatedEnd ? " EST" : ""}`;
+      const scheduleBadge = item.schedule ? (item.activityState === "active" ? '<span class="badge valid">PROGRAM AKTİF</span>' : item.activityState === "inactive" ? '<span class="badge future">PROGRAM DIŞI</span>' : '<span class="badge future">PROGRAMI KONTROL ET</span>') : "";
+      const scheduleMeta = item.schedule ? `<span>Schedule / Item D<b>${esc(item.schedule)}</b></span>` : "";
+      const replacementMeta = item.replacedBy?.replacementIdent ? `<span>Yerine geçen<b>${esc(item.replacedBy.replacementIdent)}</b></span>` : "";
+      const scheduleNotice = item.schedule && item.activityState === "unknown" ? '<div class="source-line">Schedule otomatik olarak güvenle yorumlanamadı. Item D ham biçimde gösteriliyor; NOTAM gizlenmedi.</div>' : "";
+      card.innerHTML = `<div class="notam-card-head"><div><h2>${esc(item.ident || item.id || "NOTAM")}</h2><div class="notam-location">${esc([item.icaoLocation || item.location,item.fir].filter(Boolean).join(" · "))}</div></div></div><div class="badges"><span class="badge ${esc(stateClass)}">${esc(stateLabel(state))}</span>${scheduleBadge}${item.type ? `<span class="badge">${esc(item.type)}</span>` : ""}${item.classification ? `<span class="badge">${esc(item.classification)}</span>` : ""}${item.scope ? `<span class="badge">SCOPE ${esc(item.scope)}</span>` : ""}</div><div class="notam-meta"><span>Başlangıç<b>${esc(fmt(item.effectiveStart))}</b></span><span>Bitiş<b>${esc(endText)}</b></span>${scheduleMeta}${replacementMeta}<span>Q / Selection<b>${esc(item.selectionCode || "—")}</b></span><span>Traffic<b>${esc(item.traffic || "—")}</b></span><span>Purpose<b>${esc(item.purpose || "—")}</b></span><span>Limits<b>${esc(limitText)}</b></span></div>${scheduleNotice}<div class="notam-text">${esc(item.text || "NOTAM metni bulunamadı.")}</div><div class="notam-foot"><span>${esc(fmt(item.lastUpdated))}</span><button type="button">Kopyala</button></div>`;
+      card.querySelector("button")?.addEventListener("click", async event => { try { await navigator.clipboard.writeText(item.text || item.ident || ""); const old = event.currentTarget.textContent; event.currentTarget.textContent = "Kopyalandı"; setTimeout(() => event.currentTarget.textContent = old, 900); } catch (_) {} });
+    }
+
+    function syncMessage(dataStatus) {
+      const labels={"not-initialized":"İlk NOTAM yüklemesi henüz başlamadı.",initializing:"İlk NOTAM yüklemesi sürüyor; liste eksik olabilir.",recovering:"Veri kurtarılıyor; liste eksik olabilir.",syncing:"FAA güncellemeleri işleniyor.",stale:"NOTAM verisi güncel değil.",error:"NOTAM senkronizasyonu başarısız; veriye güvenilmemeli.",unknown:"NOTAM veri güncelliği doğrulanamadı."};
+      if(dataStatus?.ready)return "";
+      return labels[dataStatus?.status]||labels.unknown;
+    }
     function renderItems(payload) {
-      results.innerHTML = "";
-      if (!payload.items?.length) { results.innerHTML = '<div class="empty-box">Bu filtrelerle gösterilecek NOTAM bulunamadı.</div>'; return; }
-      const fragment = document.createDocumentFragment();
-      payload.items.forEach(item => {
-        const card = document.createElement("article");
-        card.className = "notam-card";
-        const state = item.temporalState || item.status || "valid";
-        const stateClass = state === "replaced" ? "cancelled" : state;
-        const limitText = [item.lowerLimit,item.upperLimit].filter(Boolean).join(" → ") || (item.minimumFl != null || item.maximumFl != null ? `FL ${item.minimumFl ?? "?"} → ${item.maximumFl ?? "?"}` : "Dikey limit belirtilmemiş");
-        const isPerm = String(item.effectiveEndRaw || "").trim().toUpperCase() === "PERM";
-        const endText = isPerm ? "PERM" : `${fmt(item.effectiveEnd)}${item.estimatedEnd ? " EST" : ""}`;
-        const scheduleBadge = item.schedule ? (item.activityState === "active" ? '<span class="badge valid">PROGRAM AKTİF</span>' : item.activityState === "inactive" ? '<span class="badge future">PROGRAM DIŞI</span>' : '<span class="badge future">PROGRAMI KONTROL ET</span>') : "";
-        const scheduleMeta = item.schedule ? `<span>Schedule / Item D<b>${esc(item.schedule)}</b></span>` : "";
-        const replacementMeta = item.replacedBy?.replacementIdent ? `<span>Yerine geçen<b>${esc(item.replacedBy.replacementIdent)}</b></span>` : "";
-        const scheduleNotice = item.schedule && item.activityState === "unknown" ? '<div class="source-line">Schedule otomatik olarak güvenle yorumlanamadı. Item D ham biçimde gösteriliyor; NOTAM gizlenmedi.</div>' : "";
-        card.innerHTML = `<div class="notam-card-head"><div><h2>${esc(item.ident || item.id || "NOTAM")}</h2><div class="notam-location">${esc([item.icaoLocation || item.location,item.fir].filter(Boolean).join(" · "))}</div></div></div><div class="badges"><span class="badge ${esc(stateClass)}">${esc(stateLabel(state))}</span>${scheduleBadge}${item.type ? `<span class="badge">${esc(item.type)}</span>` : ""}${item.classification ? `<span class="badge">${esc(item.classification)}</span>` : ""}${item.scope ? `<span class="badge">SCOPE ${esc(item.scope)}</span>` : ""}</div><div class="notam-meta"><span>Başlangıç<b>${esc(fmt(item.effectiveStart))}</b></span><span>Bitiş<b>${esc(endText)}</b></span>${scheduleMeta}${replacementMeta}<span>Q / Selection<b>${esc(item.selectionCode || "—")}</b></span><span>Traffic<b>${esc(item.traffic || "—")}</b></span><span>Purpose<b>${esc(item.purpose || "—")}</b></span><span>Limits<b>${esc(limitText)}</b></span></div>${scheduleNotice}<div class="notam-text">${esc(item.text || "NOTAM metni bulunamadı.")}</div><div class="notam-foot"><span>${esc(fmt(item.lastUpdated))}</span><button type="button">Kopyala</button></div>`;
-        card.querySelector("button")?.addEventListener("click", async event => { try { await navigator.clipboard.writeText(item.text || item.ident || ""); const old = event.currentTarget.textContent; event.currentTarget.textContent = "Kopyalandı"; setTimeout(() => event.currentTarget.textContent = old, 900); } catch (_) {} });
+      results.innerHTML="";
+      if(!payload.items?.length){
+        const empty=document.createElement("div");empty.className="empty-box";
+        empty.textContent=syncMessage(payload.dataStatus)||"Bu filtrelerle gösterilecek NOTAM bulunamadı.";
+        results.appendChild(empty);return;
+      }
+      const fragment=document.createDocumentFragment();
+      payload.items.forEach(item=>{
+        const card=document.createElement("details");card.className="notam-card";
+        const summary=document.createElement("summary");summary.style.cursor="pointer";
+        const state=item.temporalState||item.status||"unknown",stateClass=state==="replaced"?"cancelled":state;
+        const heading=document.createElement("span");heading.className="notam-card-head";
+        const title=document.createElement("strong");title.textContent=item.ident||item.id||"NOTAM";
+        const location=document.createElement("span");location.className="notam-location";location.textContent=[item.icaoLocation||item.location,item.fir].filter(Boolean).join(" · ");
+        const badge=document.createElement("span");badge.className="badge "+stateClass;badge.textContent=stateLabel(state);
+        heading.append(title,location,badge);summary.appendChild(heading);
+        const preview=document.createElement("div");preview.className="notam-text";
+        preview.textContent=(item.text||"Metin bulunamadı.")+(item.textTruncated?"…":"");summary.appendChild(preview);
+        const hint=document.createElement("span");hint.className="source-line";hint.textContent="Tam NOTAM ve geçerlilik bilgilerini aç";summary.appendChild(hint);
+        const detail=document.createElement("div");detail.className="plain-block";
+        card.append(summary,detail);
+        let loaded=false,loading=false;
+        card.addEventListener("toggle",async()=>{
+          if(!card.open||loaded||loading)return;
+          loading=true;detail.textContent="NOTAM detayı yükleniyor…";
+          try{
+            const q=new URLSearchParams({action:"detail",id:String(item.id),at:payload.atUtc});
+            const response=await fetch("/api/notam.php?"+q,{cache:"no-store"});
+            const data=await response.json();
+            if(!response.ok||!data?.ok||!data.notam)throw new Error(data?.error||"NOTAM detayı alınamadı.");
+            fillNotamDetail(detail,data.notam);
+            const notice=syncMessage(data.dataStatus);
+            if(notice){const p=document.createElement("p");p.className="source-line";p.textContent=notice;detail.prepend(p);}
+            loaded=true;
+          }catch(error){detail.textContent=(error?.message||"Detay alınamadı.")+" Tekrar açarak yeniden deneyebilirsin.";}
+          finally{loading=false;}
+        });
         fragment.appendChild(card);
       });
       results.appendChild(fragment);
@@ -386,45 +425,47 @@
 
     function renderPaging(payload) {
       const p = payload.paging || {};
-      if (fields.count) fields.count.textContent = Number(p.total || 0).toLocaleString("tr-TR");
-      if (fields.label) fields.label.textContent = `NOTAM · ${p.returned || 0} gösteriliyor`;
-      if (fields.pageInfo) fields.pageInfo.textContent = p.pages ? `Sayfa ${p.page} / ${p.pages}` : "Sayfa 0 / 0";
+      if (fields.count) fields.count.textContent = p.total==null?"":Number(p.total).toLocaleString("tr-TR");
+      if (fields.label) fields.label.textContent = `${p.returned || 0} NOTAM gösteriliyor`;
+      if (fields.pageInfo) fields.pageInfo.textContent = p.pages==null?`Sayfa ${p.page||1}`:p.pages?`Sayfa ${p.page} / ${p.pages}`:"Sayfa 0 / 0";
       if (fields.prev) fields.prev.disabled = !p.hasPrevious;
       if (fields.next) fields.next.disabled = !p.hasNext;
     }
 
     async function load(targetPage = currentPage) {
-      controller?.abort(); controller = new AbortController(); currentPage = Math.max(1,targetPage);
+      controller?.abort(); const requestController=new AbortController();controller=requestController;currentPage=Math.max(1,targetPage);
       const q = params(currentPage);
       if (fields.status) fields.status.textContent = "FAA NMS verisi yükleniyor…";
+      if(fields.prev)fields.prev.disabled=true;if(fields.next)fields.next.disabled=true;
       if (fields.apply) fields.apply.disabled = true;
       try {
-        const response = await fetch(`/api/notam.php?${q}`, {cache:"no-store",signal:controller.signal});
+        const response = await fetch(`/api/notam.php?${q}`, {cache:"no-store",signal:requestController.signal});
         const payload = await response.json().catch(() => null);
         if (!response.ok || !payload?.ok) throw new Error(payload?.error || `HTTP ${response.status}`);
+        if(controller!==requestController)return;
         currentPage = Number(payload.paging?.page) || 1;
         renderItems(payload); renderPaging(payload);
         if (fields.status) {
           const unresolved = Number(payload.referenceResolution?.unresolved) || 0;
-          fields.status.textContent = `${String(payload.state || "").toUpperCase()} · ${fmt(payload.atUtc)}`
+          fields.status.textContent = [syncMessage(payload.dataStatus),payload.coverage?.complete===false?"Seçilen geçmiş zaman için veri kapsamı eksik.":"",`UTC: ${fmt(payload.atUtc)}`,`Son başarılı FAA güncellemesi: ${fmt(payload.dataStatus?.lastSuccessfulSyncUtc)}`].filter(Boolean).join(" · ")
             + (unresolved > 0 ? ` · Veri genelinde ${unresolved} iptal/değiştirme referansı doğrulanamadı; ilgili kayıtlar bu referanslarla gizlenmedi.` : "");
         }
       } catch (error) {
-        if (error?.name === "AbortError") return;
+        if (error?.name === "AbortError"||controller!==requestController) return;
         results.innerHTML = `<div class="error-box">${esc(error?.message || "NOTAM listesi yüklenemedi.")}</div>`;
         if (fields.status) fields.status.textContent = "API hatası";
-      } finally { if (fields.apply) fields.apply.disabled = false; }
+      } finally { if (fields.apply&&controller===requestController) fields.apply.disabled = false; }
     }
 
     function normalizeCode(el) { if (el) el.value = el.value.toUpperCase().replace(/[^A-Z0-9]/g, ""); }
     [fields.icao,fields.fir,fields.purpose,fields.selection].forEach(el => el?.addEventListener("input", () => normalizeCode(el)));
     fields.apply?.addEventListener("click", () => load(1));
-    fields.reset?.addEventListener("click", () => { Object.values(fields).forEach(() => {}); if(fields.q)fields.q.value="";if(fields.icao)fields.icao.value="";if(fields.fir)fields.fir.value="";if(fields.state)fields.state.value="valid";if(fields.at)fields.at.value=utcInputNow();if(fields.type)fields.type.value="";if(fields.classification)fields.classification.value="";if(fields.scope)fields.scope.value="";if(fields.traffic)fields.traffic.value="";if(fields.purpose)fields.purpose.value="";if(fields.selection)fields.selection.value="";if(fields.sort)fields.sort.value="updated_desc";if(fields.limit)fields.limit.value="50";load(1); });
+    fields.reset?.addEventListener("click", () => { Object.values(fields).forEach(() => {}); if(fields.q)fields.q.value="";if(fields.icao)fields.icao.value="";if(fields.fir)fields.fir.value="";if(fields.state)fields.state.value="valid";if(fields.at)fields.at.value=utcInputNow();if(fields.type)fields.type.value="";if(fields.classification)fields.classification.value="";if(fields.scope)fields.scope.value="";if(fields.traffic)fields.traffic.value="";if(fields.purpose)fields.purpose.value="";if(fields.selection)fields.selection.value="";if(fields.sort)fields.sort.value="updated_desc";if(fields.limit)fields.limit.value="25";load(1); });
     fields.prev?.addEventListener("click", () => load(currentPage - 1));
     fields.next?.addEventListener("click", () => load(currentPage + 1));
     [fields.q,fields.icao].forEach(el => el?.addEventListener("keydown", e => { if (e.key === "Enter") load(1); }));
     if (fields.at) fields.at.value = utcInputNow();
-    loadFilters().finally(() => load(1));
+    load(1);loadFilters();
   }
 
   initShell();

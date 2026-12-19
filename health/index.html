@@ -25,26 +25,26 @@
 
       <div id="health-dashboard" hidden>
         <div class="filter-actions">
-          <button id="health-refresh" type="button">Refresh</button>
-          <button id="health-probe" type="button">Test all connections</button>
+          <button id="health-refresh" type="button">Yenile</button>
+          <button id="health-probe" type="button">Bağlantıları test et</button>
           <button id="health-logout" type="button">Logout</button>
         </div>
 
         <details class="plain-block" open>
-          <summary class="plain-block-head"><strong>System Overview</strong><span id="health-overall-badge" class="badge">UNKNOWN</span></summary>
-          <div id="health-overall" class="decode-list"></div>
+          <summary class="plain-block-head"><strong>NOTAM ve sistem durumu</strong><span id="health-overall-badge" class="badge">UNKNOWN</span></summary>
+          <div id="health-overall" class="decode-list"></div><progress id="health-sync-progress" style="width:100%" hidden></progress><p id="health-sync-notice" class="source-line" aria-live="polite"></p>
           <div class="plain-block-head"><strong>Recent Issues · 3 days</strong></div>
           <div id="health-recent-issues" class="results"></div>
         </details>
 
-        <details class="plain-block" open>
+        <details class="plain-block">
           <summary class="plain-block-head"><strong>API</strong><span id="health-api-badge" class="badge">UNKNOWN</span></summary>
           <div id="health-api" class="decode-list"></div>
         </details>
 
-        <details class="plain-block">
+        <details id="health-db-section" class="plain-block">
           <summary class="plain-block-head"><strong>MariaDB / Navdata</strong><span id="health-db-badge" class="badge">UNKNOWN</span></summary>
-          <div id="health-db" class="decode-list"></div><pre id="health-db-counts">Loading…</pre>
+          <div id="health-db" class="decode-list"></div><div id="health-db-counts" class="decode-list"></div>
         </details>
 
         <details class="plain-block">
@@ -65,18 +65,18 @@
         <details id="health-notam-section" class="plain-block">
           <summary class="plain-block-head"><strong>FAA NMS / NOTAM</strong><span id="health-notam-badge" class="badge">UNKNOWN</span></summary>
           <div class="filter-actions"><button id="health-delta" type="button">Delta Sync</button></div>
-          <div id="health-nms" class="decode-list"></div><pre id="health-nms-detail">Loading…</pre>
-          <div class="plain-block-head"><strong>Unresolved Geometry Issues</strong></div><div id="health-geometry-issues" class="results"></div>
-          <div class="plain-block-head"><strong>Latest NOTAMs</strong></div><div id="health-notam-list" class="results"></div>
+          <div id="health-nms" class="decode-list"></div><details><summary>Teknik ayrıntılar</summary><pre id="health-nms-detail">Loading…</pre></details>
+          <details><summary>Haritalama / geometri ayrıntıları</summary><div id="health-geometry-issues" class="results"></div></details>
+          <details id="health-latest-section"><summary>Son NOTAM kayıtları ve RAW FAA</summary><div id="health-notam-list" class="results"></div>
           <div class="weather-results">
             <section class="plain-block"><div class="plain-block-head"><strong>Parsed</strong></div><pre id="health-notam-parsed">Select a NOTAM.</pre></section>
             <section class="plain-block"><div class="plain-block-head"><strong>RAW FAA</strong></div><pre id="health-notam-raw">Select a NOTAM.</pre></section>
-          </div>
+          </div></details>
         </details>
 
-        <details class="plain-block">
+        <details id="health-jobs-section" class="plain-block">
           <summary class="plain-block-head"><strong>Cron &amp; Jobs</strong><span id="health-jobs-badge" class="badge">UNKNOWN</span></summary>
-          <pre id="health-jobs">Loading…</pre>
+          <div id="health-jobs" class="decode-list"></div><details><summary>Teknik ayrıntılar</summary><pre id="health-jobs-raw">Loading…</pre></details>
         </details>
 
         <details id="health-logs-section" class="plain-block">
@@ -118,7 +118,7 @@
   const API = "/api/health.php";
   const $ = id => document.getElementById(id);
   const esc = value => String(value ?? "").replace(/[&<>\"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'\"':"&quot;"}[c]));
-  let snapshot=null,notamsLoaded=false,logFilesLoaded=false,settingsTouched=false,latestNotams=[];
+  let snapshot=null,notamsLoaded=false,logFilesLoaded=false,settingsTouched=false,latestNotams=[],loading=false;
 
   async function req(action,options={}) {
     const response=await fetch(`${API}?action=${action}`,{cache:"no-store",credentials:"same-origin",...options});
@@ -127,9 +127,9 @@
   }
   const row=(label,value)=>`<div class="decode-row"><span>${esc(label)}</span><strong>${value??"—"}</strong></div>`;
   function probeState(probe){if(!probe)return"unknown";if(probe.ok)return"ok";if(Number(probe.status)===429)return"warn";return"error";}
-  function combine(states){if(states.includes("error"))return"error";if(states.includes("warn")||states.includes("warning"))return"warn";if(states.includes("unknown"))return"unknown";return"ok";}
-  function label(state){return state==="ok"?"OK":state==="stale"?"STALE":state==="delayed"?"DELAYED":state==="warn"||state==="warning"?"WARNING":state==="error"?"ERROR":"UNKNOWN";}
-  function badge(id,state){const el=$(id);if(!el)return;el.textContent=label(state);el.className=`badge ${state==="ok"?"valid":state==="error"?"cancelled":state==="warn"||state==="warning"||state==="stale"||state==="delayed"?"future":""}`;}
+  function combine(states){if(states.includes("error"))return"error";if(states.some(s=>["warn","warning","stale","delayed","initializing","recovering","not-initialized","syncing"].includes(s)))return"warn";if(states.includes("unknown"))return"unknown";return"ok";}
+  function label(state){return ({ok:"OK",stale:"ESKİ VERİ",delayed:"GECİKTİ",warn:"UYARI",warning:"UYARI",error:"HATA",initializing:"İLK YÜKLEME",recovering:"KURTARILIYOR",syncing:"GÜNCELLENİYOR","not-initialized":"BAŞLATILMADI",unknown:"BİLİNMİYOR"})[state]||"BİLİNMİYOR";}
+  function badge(id,state){const el=$(id);if(!el)return;el.textContent=label(state);el.className=`badge ${state==="ok"?"valid":state==="error"?"cancelled":["warn","warning","stale","delayed","initializing","recovering","syncing","not-initialized"].includes(state)?"future":""}`;}
   function probeLabel(probe){if(!probe)return"Not tested";return[label(probeState(probe)),probe.status?`HTTP ${probe.status}`:"",probe.ms!=null?`${probe.ms} ms`:""].filter(Boolean).join(" · ");}
   function showLogin(message=""){$("health-login").hidden=false;$("health-dashboard").hidden=true;$("health-login-status").textContent=message;}
   function showDashboard(){$("health-login").hidden=true;$("health-dashboard").hidden=false;}
@@ -140,65 +140,79 @@
     snapshot=data;$("health-time").textContent=data.generatedAt||"";
     const net=data.network||{},api=net.api||{},files=data.apiFiles||{},db=data.database||{},local=data.nms||{},nmsConfig=data.nmsConfig||{},jobs=data.jobs||{},cron=local.cronState||{};
     const geometryWarnings=Number(cron.geometryWarnings||0),geometryDiagnostics=cron.geometryDiagnostics||{},unresolvedGeometry=Number(geometryDiagnostics.unresolvedCount||0),skipped=Number(cron.skipped||0),recentIssues=Array.isArray(cron.recentIssues)?cron.recentIssues:[];
-    const apiState=combine(Object.values(files).map(v=>v?"ok":"error").concat(Object.values(api).map(probeState)));
-    const dbState=db.ok?"ok":"error",mapState=combine([probeState(net.mapPage),probeState(net.mapScript),probeState(net.maplibre),probeState(net.osm),probeState(api.navdata),probeState(api.notam)]),weatherState=combine([probeState(api.metartaf),probeState(api.wafs),probeState(net.wafsFeed)]),adsbState=probeState(api.adsb);
-    let currentNotamState=nmsConfig.credentialsConfigured===false?"error":local.syncHealth==="stale"?"warn":local.state?.last_error?"error":cron.ok===false&&!cron.rateLimitedLocally?"error":unresolvedGeometry>0||skipped>0||geometryWarnings>0?"warn":"ok";
-    if(net.faa)currentNotamState=combine([currentNotamState,probeState(net.faa)]);
-    const notamState=recentIssues.length&&currentNotamState==="ok"?"warn":currentNotamState;
-
+    const checked=net.checkedAt?Date.parse(net.checkedAt):NaN;
+    const probeFresh=Number.isFinite(checked)&&Date.now()-checked<=30*60*1000;
+    const apiState=combine(Object.values(files).map(v=>v?"ok":"error").concat(["metartaf","notam","navdata","wafs","adsb"].map(k=>probeFresh?probeState(api[k]):"unknown")));
+    const dbState=db.ok?"ok":"error",mapState=probeFresh?combine([probeState(net.mapPage),probeState(net.mapScript),probeState(net.maplibre),probeState(net.osm),probeState(api.navdata),probeState(api.notam)]):"unknown",weatherState=probeFresh?combine([probeState(api.metartaf),probeState(api.wafs),probeState(net.wafsFeed)]):"unknown",adsbState=probeFresh?probeState(api.adsb):"unknown";
+    const syncState=nmsConfig.credentialsConfigured===false?"error":local.syncHealth||"unknown";
+    const notamState=syncState==="ok"&&(recentIssues.length||unresolvedGeometry||skipped)?"warn":syncState;
     const jobsSeverity=jobs.cron?.status||"unknown";
-    const cronAge=Number(jobs.cron?.ageSeconds),hasCronAge=Number.isFinite(cronAge)&&cronAge>=0;
-    const cronLastResult=cron.ok===true?"ok":cron.ok===false?"error":"unknown";
+    const rawAge=jobs.cron?.ageSeconds,cronAge=rawAge==null?null:Number(rawAge),hasCronAge=cronAge!==null&&Number.isFinite(cronAge)&&cronAge>=0;
+    const cronLastResult=cron.ok===true?"ok":cron.ok===false&&!cron.rateLimitedLocally?"error":"unknown";
     const cronFreshness=!hasCronAge?"unknown":cronAge>1800?"stale":cronAge>900?"delayed":"ok";
-    const jobsDisplayState=cronLastResult==="ok"&&(cronFreshness==="stale"||cronFreshness==="delayed")?cronFreshness:jobsSeverity;
-
-    const liveCurrentState=combine([apiState,dbState,mapState,weatherState,adsbState,currentNotamState]);
-    let currentOperation=liveCurrentState;
-    if(cronLastResult==="error")currentOperation="error";
-    else if(cronFreshness==="stale"&&currentOperation!=="error")currentOperation="stale";
-    else if(cronFreshness==="delayed"&&currentOperation==="ok")currentOperation="delayed";
-
-    const overallBase=combine([apiState,dbState,mapState,weatherState,adsbState,currentNotamState,jobsSeverity]);
-    const overallState=recentIssues.length&&overallBase==="ok"?"warn":overallBase;
-    let cronReason="Cron status is not available.";
-    if(cronLastResult==="error")cronReason=cron.error?`Last cron failed: ${cron.error}`:"Last recorded cron run failed.";
-    else if(cronFreshness==="stale")cronReason=`Cron state has not updated for ${duration(cronAge)}. Last recorded cron result was OK.`;
-    else if(cronFreshness==="delayed")cronReason=`Cron update is delayed by ${duration(cronAge)}. Last recorded cron result was OK.`;
-    else if(cronLastResult==="ok")cronReason="Cron is updating within the expected window. Last recorded result was OK.";
-
-    badge("health-overall-badge",overallState);badge("health-api-badge",apiState);badge("health-db-badge",dbState);badge("health-map-badge",mapState);badge("health-weather-badge",weatherState);badge("health-adsb-badge",adsbState);badge("health-notam-badge",notamState);badge("health-jobs-badge",jobsDisplayState);
-    $("health-overall").innerHTML=[row("Overall",label(overallState)),row("Current operation",label(currentOperation)),row("Reason",esc(cronReason)),row("Last cron result",label(cronLastResult)),row("Cron freshness",label(cronFreshness)),row("Cron age",hasCronAge?esc(duration(cronAge)):"—"),row("Expected interval","5 min"),row("Recent issues · 3 days",esc(recentIssues.length)),row("Last cron",cron.updatedAt?esc(cron.updatedAt):"—")].join("");
+    const expected=cron.expected==null?null:Number(cron.expected),processed=cron.processed==null?null:Number(cron.processed);
+    const loadingPhase=["initializing","recovering"].includes(syncState);
+    const progressValid=loadingPhase&&expected!==null&&expected>0&&processed!==null&&processed>=0;
+    const lastError=(!cron.rateLimitedLocally?cron.error:null)||local.state?.last_error||null;
+    let syncReason=({ok:"İlk yükleme ve son senkronizasyon doğrulandı.",initializing:"Başlangıç verisi hazırlanıyor. Bu aşamada NOTAM listesi tamamlanmamıştır.",recovering:"FAA verisi yeniden yükleniyor; veri kapsamı henüz doğrulanmadı.",syncing:"Yeni NOTAM verileri işleniyor.","not-initialized":"İlk yükleme henüz tamamlanmadı. cPanel NOTAM Cron Job kontrol edilmeli.",stale:"FAA verisi veya Cron durumu eski; veriyi güncel kabul etme.",delayed:"Planlanan NOTAM güncellemesi gecikti.",error:"NOTAM senkronizasyonu başarısız; veri kapsamı doğrulanamadı.",unknown:"Senkronizasyon veya Cron durumu doğrulanamadı."})[syncState]||"Durum doğrulanamadı.";
+    const overallState=combine([apiState,dbState,mapState,weatherState,adsbState,notamState,jobsSeverity]);
+    badge("health-overall-badge",overallState);badge("health-api-badge",apiState);badge("health-db-badge",dbState);badge("health-map-badge",mapState);badge("health-weather-badge",weatherState);badge("health-adsb-badge",adsbState);badge("health-notam-badge",notamState);badge("health-jobs-badge",cronFreshness==="stale"||cronFreshness==="delayed"?cronFreshness:jobsSeverity);
+    const count=local.counts||{};
+    $("health-overall").innerHTML=[row("NOTAM durumu",esc(label(syncState))),row("Son başarılı FAA güncellemesi (UTC)",esc(local.state?.last_successful_sync||"Henüz yok")),row("Veri yaşı",local.syncAgeSeconds==null?"—":esc(duration(local.syncAgeSeconds))),row("Cron sonucu",cron.running?"Çalışıyor":esc(label(cronLastResult))),row("Cron bildirim tazeliği",hasCronAge?esc(label(cronFreshness)):"Henüz doğrulanmadı"),row("Cron son bildirimi (UTC)",esc(cron.updatedAt||"—")),row("Planlanan aralık","5 dakika"),row("İlk yükleme",local.state?.last_full_load?esc(local.state.last_full_load+" UTC"):progressValid?esc(processed+" / "+expected):"Tamamlanmadı"),row("Son alınan / işlenen",cron.received==null?"—":esc(cron.received+" / "+(cron.processed??"—"))),row("Atlanan kayıt",cron.skipped==null?"—":esc(cron.skipped)),row("Toplam NOTAM (son ölçüm)",count.total==null?"—":esc(count.total.toLocaleString("tr-TR"))),row("Sayım zamanı",esc(local.countsAt||"—")),row("FAA kimlik doğrulaması",probeFresh?esc(probeLabel(net.faa)):"Güncel test yok"),row("Son hata",esc(lastError||"Yok")),row("Son bağlantı testi",esc(net.checkedAt||"Henüz test edilmedi"))].join("");
+    $("health-sync-notice").textContent=syncReason+(probeFresh?"":" Diğer servis bağlantı testleri güncel değil; gerekirse Bağlantıları test et.");
+    const bar=$("health-sync-progress");bar.hidden=!progressValid;if(progressValid){bar.max=expected;bar.value=Math.min(processed,expected);}
+    $("health-delta").disabled=loading||!local.state?.last_full_load||!["ok","delayed"].includes(syncState)||!!cron.running;
     $("health-recent-issues").innerHTML=recentIssues.length?recentIssues.map(issue=>`<div class="notam-card"><strong>${esc(String(issue.severity||"warning").toUpperCase())} · ${esc(issue.type||"issue")}</strong><span class="source-line">${esc(issue.summary||"Issue recorded")}</span><span class="source-line">Last: ${esc(issue.lastAt||"—")} · occurrences: ${esc(issue.occurrences||1)}</span></div>`).join(""):'<div class="empty-box">No issues recorded in the last 3 days.</div>';
 
     $("health-api").innerHTML=Object.keys(files).map(name=>row(name,`${files[name]?"FILE OK":"FILE MISSING"}${api[name]?" · "+esc(probeLabel(api[name])):""}`)).join("");
-    $("health-db").innerHTML=[row("Connection",label(dbState)),row("Server",esc(db.serverVersion||"—")),row("Host",esc(db.host||"—")),row("Port",esc(db.port||"—")),row("Database",esc(db.database||"—")),row("DB User",esc(db.user||"—")),row("Latency",db.latencyMs!=null?esc(db.latencyMs+" ms"):"—")].join("");$("health-db-counts").textContent=JSON.stringify(db.counts||{},null,2);
+    $("health-db").innerHTML=[row("Connection",label(dbState)),row("Server",esc(db.serverVersion||"—")),row("Host",esc(db.host||"—")),row("Port",esc(db.port||"—")),row("Database",esc(db.database||"—")),row("DB User",esc(db.user||"—")),row("Latency",db.latencyMs!=null?esc(db.latencyMs+" ms"):"—")].join("");$("health-db-counts").innerHTML=db.counts?Object.entries(db.counts).map(([name,value])=>row(name,esc(value??"—"))).join(""):"Tablo sayımları ayrıntılar açıldığında alınır."
     $("health-map").innerHTML=[row("/map/",esc(probeLabel(net.mapPage))),row("map.js",esc(probeLabel(net.mapScript))),row("MapLibre",esc(probeLabel(net.maplibre))),row("OSM Tiles",esc(probeLabel(net.osm))),row("Navdata layer",esc(probeLabel(api.navdata))),row("NOTAM layer",esc(probeLabel(api.notam)))].join("");
     $("health-weather").innerHTML=[row("METAR / TAF API",esc(probeLabel(api.metartaf))),row("WAFS API",esc(probeLabel(api.wafs))),row("AWC WAFS feed",esc(probeLabel(net.wafsFeed)))].join("");
     $("health-adsb").innerHTML=[row("ADS-B API",esc(probeLabel(api.adsb))),row("Source",esc(api.adsb?.meta?.source||"TheAirTraffic")),row("Mode",esc(api.adsb?.meta?.mode||"binCraft+zstd")),row("Upstream HTTP",esc(api.adsb?.meta?.upstreamStatus??"—"))].join("");
-    $("health-nms").innerHTML=[row("Environment",esc(nmsConfig.environment||"—")),row("FAA Credentials",nmsConfig.credentialsConfigured?"Configured":"Missing"),row("FAA Auth",esc(probeLabel(net.faa))),row("Sync Health",esc(local.syncHealth||"—")),row("Sync Age",local.syncAgeSeconds!=null?esc(local.syncAgeSeconds+" s"):"—"),row("Latest NOTAM",esc(local.latestNotamUpdate||"—")),row("Last batch received",cron.received!=null?esc(cron.received):"—"),row("Last batch processed",cron.processed!=null?esc(cron.processed):"—"),row("Last batch skipped",cron.skipped!=null?esc(cron.skipped):"—"),row("Last batch geometry warnings",esc(geometryWarnings)),row("Recent issues · 3 days",esc(recentIssues.length)),row("Unresolved geometry issues",esc(unresolvedGeometry)),row("Resolved by text fallback",esc(geometryDiagnostics.resolvedByFallback??0)),row("Resolved by referenced NOTAM",esc(geometryDiagnostics.resolvedByReference??0)),row("Geometry not applicable",esc(geometryDiagnostics.notApplicable??0)),row("Last geometry warning",esc(geometryDiagnostics.lastWarningAt||"—")),row("Total",esc(local.counts?.total??"—")),row("Active",esc(local.counts?.active??"—")),row("Future",esc(local.counts?.future??"—")),row("Expired",esc(local.counts?.expired??"—")),row("Cancelled",esc(local.counts?.cancelled??"—")),row("PERM",esc(local.counts?.permanent??"—"))].join("");
+    $("health-nms").innerHTML=[row("Environment",esc(nmsConfig.environment||"—")),row("FAA Credentials",nmsConfig.credentialsConfigured?"Configured":"Missing"),row("FAA Auth",esc(probeLabel(net.faa))),row("Senkronizasyon",esc(label(syncState))),row("Sync Age",local.syncAgeSeconds!=null?esc(local.syncAgeSeconds+" s"):"—"),row("Latest NOTAM",esc(local.latestNotamUpdate||"—")),row("Last batch received",cron.received!=null?esc(cron.received):"—"),row("Last batch processed",cron.processed!=null?esc(cron.processed):"—"),row("Last batch skipped",cron.skipped!=null?esc(cron.skipped):"—"),row("Last batch geometry warnings",esc(geometryWarnings)),row("Recent issues · 3 days",esc(recentIssues.length)),row("Unresolved geometry issues",esc(unresolvedGeometry)),row("Resolved by text fallback",esc(geometryDiagnostics.resolvedByFallback??0)),row("Resolved by referenced NOTAM",esc(geometryDiagnostics.resolvedByReference??0)),row("Geometry not applicable",esc(geometryDiagnostics.notApplicable??0)),row("Last geometry warning",esc(geometryDiagnostics.lastWarningAt||"—")),row("Total",esc(local.counts?.total??"—")),row("Zamanı geçerli, iptal işaretlenmemiş (referans/schedule hariç)",esc(local.counts?.active??"—")),row("Future",esc(local.counts?.future??"—")),row("Expired",esc(local.counts?.expired??"—")),row("Cancelled",esc(local.counts?.cancelled??"—")),row("PERM",esc(local.counts?.permanent??"—")),row("Sayımların zamanı",esc(local.countsAt||"—")),row("İlk yükleme ilerlemesi",progressValid?esc(processed+" / "+expected):"—"),row("Son başarılı sync",esc(local.state?.last_successful_sync||"—")),row("Son hata",esc(lastError||"Yok"))].join("");
     $("health-nms-detail").textContent=JSON.stringify({state:local.state,currentCron:{ok:cron.ok,mode:cron.mode,updatedAt:cron.updatedAt,received:cron.received,processed:cron.processed,skipped:cron.skipped,geometryWarnings:cron.geometryWarnings,error:cron.error},recentIssues},null,2);
     const unresolvedItems=Array.isArray(geometryDiagnostics.unresolved)?geometryDiagnostics.unresolved:[];$("health-geometry-issues").innerHTML=unresolvedItems.length?unresolvedItems.map(issue=>`<div class="notam-card"><strong>${esc(issue.ident||issue.nmsId||"Unknown NOTAM")}</strong><span class="notam-location">${esc(issue.location||"")}</span><span class="source-line">${esc(issue.geometryType||"geometry")} · ${esc(issue.time||"")}</span><span class="source-line">${esc(issue.reference?`Reference ${issue.reference} unresolved`:issue.error||"Geometry unresolved")}</span></div>`).join(""):'<div class="empty-box">No unresolved geometry issues.</div>';
-    $("health-jobs").textContent=JSON.stringify(jobs,null,2);
+    $("health-jobs").innerHTML=[row("Cron durumu",esc(label(jobsSeverity))),row("Son çalışma bildirimi",esc(cron.updatedAt||"—")),row("Son sonuç",esc(label(cronLastResult))),row("Yaş",hasCronAge?esc(duration(cronAge)):"—"),row("Aşama",esc(cron.mode||"—")),row("Alınan / işlenen",cron.received==null?"—":esc(cron.received+" / "+(cron.processed??"—"))),row("Son hata",esc(lastError||"Yok"))].join("");$("health-jobs-raw").textContent=JSON.stringify(jobs,null,2);
 
     const settings=data.settings||{};if(!settingsTouched){const pairs=[["health-nms-env",settings.nms?.environment||"production"],["health-nms-client",settings.nms?.clientId||""],["health-db-host",settings.db?.host||""],["health-db-port",settings.db?.port||3306],["health-db-name",settings.db?.database||""],["health-db-user",settings.db?.user||""]];pairs.forEach(([id,value])=>{const el=$(id);el.value=value;el.dataset.original=String(value);});$("health-nms-secret").value="";$("health-nms-secret").dataset.original="";$("health-nms-secret").placeholder=settings.nms?.clientSecretConfigured?"secret configured":"secret missing";$("health-db-password").value="";$("health-db-password").dataset.original="";$("health-db-password").placeholder=settings.db?.passwordConfigured?"password configured":"password missing";}
   }
 
-  async function load(probe=false){$("health-refresh").disabled=$("health-probe").disabled=true;try{render(await req(`snapshot${probe?"&probe=1":""}`));}catch(error){if(String(error.message).includes("authentication")){showLogin("Session expired.");return;}alert(error.message);}finally{$("health-refresh").disabled=$("health-probe").disabled=false;}}
+  async function load(probe=false,stats=false,details=false){
+    if(loading)return;loading=true;$("health-refresh").disabled=$("health-probe").disabled=true;
+    try{
+      const previous=snapshot,revision=n=>[n?.state?.last_successful_sync,n?.state?.last_full_load].join("|");
+      const wantStats=stats||!previous;
+      let data=await req("snapshot&stats="+(wantStats?1:0)+"&details="+(details?1:0)+(probe?"&probe=1":""));
+      if(!wantStats&&previous&&revision(data.nms)!==revision(previous.nms)&&!["initializing","recovering"].includes(data.nms?.syncHealth)){
+        data=await req("snapshot&stats=1&details="+(details?1:0));
+      }
+      if(data.nms?.counts==null&&previous&&revision(data.nms)===revision(previous.nms)){
+        data.nms.counts=previous.nms?.counts;data.nms.countsAt=previous.nms?.countsAt;data.nms.latestNotamUpdate=previous.nms?.latestNotamUpdate;
+      }
+      if(data.database?.counts==null&&previous?.database?.counts)data.database.counts=previous.database.counts;
+      if(data.jobs?.temporaryCaches==null&&previous?.jobs?.temporaryCaches)data.jobs.temporaryCaches=previous.jobs.temporaryCaches;
+      render(data);
+    }catch(error){
+      if(String(error.message).includes("authentication")){showLogin("Session expired.");return;}
+      $("health-sync-notice").textContent="Health verisi yenilenemedi: "+error.message;
+      badge("health-overall-badge","unknown");
+    }finally{loading=false;$("health-refresh").disabled=$("health-probe").disabled=false;const current=snapshot?.nms;$("health-delta").disabled=!current?.state?.last_full_load||!["ok","delayed"].includes(current?.syncHealth)||!!current?.cronState?.running;}
+  }
   function healthNotamIdent(item){const n=item?.raw?.properties?.coreNOTAMData?.notam||{},series=String(n.series||"").trim().toUpperCase(),number=String(n.number||"").trim().toUpperCase(),year=String(n.year||"").trim();let ident=number&&series&&number.startsWith(series)?number:series+number;if(!ident)ident=String(item?.parsed?.ident||item?.parsed?.id||"NOTAM");if(year&&!/\/\d{2}$/.test(ident))ident+="/"+year.slice(-2);return ident;}
   async function loadNotams(){if(notamsLoaded)return;const data=await req("notams&limit=20");latestNotams=data.items||[];latestNotams.forEach(x=>{if(x?.parsed)x.parsed.ident=healthNotamIdent(x);});notamsLoaded=true;$("health-notam-list").innerHTML=latestNotams.map((x,i)=>`<button type="button" class="notam-card" data-health-notam="${i}"><strong>${esc(x.parsed.ident)}</strong><span class="notam-location">${esc(x.parsed.location||"")}</span><span class="source-line">${esc(x.parsed.status||"")} · ${esc(x.parsed.lastUpdated||"")}</span></button>`).join("")||'<div class="empty-box">No NOTAM records.</div>';document.querySelectorAll("[data-health-notam]").forEach(button=>button.addEventListener("click",()=>{const x=latestNotams[Number(button.dataset.healthNotam)];$("health-notam-parsed").textContent=JSON.stringify(x.parsed,null,2);$("health-notam-raw").textContent=typeof x.raw==="string"?x.raw:JSON.stringify(x.raw,null,2);}));}
 
   async function loadLogFiles(){const status=$("health-log-status");status.textContent="Loading file list…";const data=await req("log-files");logFilesLoaded=true;const files=data.files||[];$("health-log-files").innerHTML=files.length?files.map(file=>`<div class="notam-card"><strong>${esc(file.file)}</strong><span class="source-line">${esc(file.type)} · ${esc(file.date)} · ${esc(bytes(file.bytes))}</span><button type="button" data-log-type="${esc(file.type)}" data-log-file="${esc(file.file)}">Download</button></div>`).join(""):'<div class="empty-box">No log files yet.</div>';document.querySelectorAll("[data-log-file]").forEach(button=>button.addEventListener("click",()=>{const type=button.dataset.logType||"",file=button.dataset.logFile||"";const link=document.createElement("a");link.href=`${API}?action=log-download&type=${encodeURIComponent(type)}&file=${encodeURIComponent(file)}`;link.download=file;document.body.appendChild(link);link.click();link.remove();}));status.textContent=`${files.length} file(s) · ${data.retentionDays||3} day retention.`;}
   async function reveal(kind,target){const password=prompt("Enter Health password again:");if(password===null)return;const data=await req("secret-reveal",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({kind,password})});const input=$(target);input.value=data.secret||"";input.dataset.original=input.value;input.type="text";setTimeout(()=>{input.type="password";},30000);}
 
-  $("health-login-form").addEventListener("submit",async event=>{event.preventDefault();$("health-login-status").textContent="Checking…";try{await req("login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:$("health-login-password").value})});$("health-login-password").value="";showDashboard();await load(true);}catch(error){$("health-login-status").textContent=error.message;}});
-  $("health-refresh").onclick=()=>load(false);$("health-probe").onclick=()=>load(true);$("health-logout").onclick=async()=>{await req("logout",{method:"POST",body:"{}"});showLogin();};
+  $("health-login-form").addEventListener("submit",async event=>{event.preventDefault();$("health-login-status").textContent="Checking…";try{await req("login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:$("health-login-password").value})});$("health-login-password").value="";showDashboard();await load(false,true);}catch(error){$("health-login-status").textContent=error.message;}});
+  $("health-refresh").onclick=()=>load(false,true,$("health-db-section").open||$("health-jobs-section").open);$("health-probe").onclick=()=>load(true,true,$("health-db-section").open||$("health-jobs-section").open);$("health-logout").onclick=async()=>{await req("logout",{method:"POST",body:"{}"});showLogin();};
   $("health-log-files-refresh").onclick=()=>loadLogFiles().catch(e=>{$("health-log-status").textContent=e.message;});
-  $("health-delta").onclick=async()=>{const b=$("health-delta");b.disabled=true;try{await req("nms-delta",{method:"POST",body:"{}"});notamsLoaded=false;logFilesLoaded=false;await load(true);await loadNotams();if($("health-logs-section").open)await loadLogFiles();}catch(e){alert(e.message)}finally{b.disabled=false}};
+  $("health-delta").onclick=async()=>{const b=$("health-delta");b.disabled=true;try{await req("nms-delta",{method:"POST",body:"{}"});notamsLoaded=false;logFilesLoaded=false;await load(false,true);if($("health-latest-section").open)await loadNotams();if($("health-logs-section").open)await loadLogFiles();}catch(e){alert(e.message)}finally{b.disabled=false}};
   $("health-reveal-faa").onclick=()=>reveal("faa-client-secret","health-nms-secret").catch(e=>alert(e.message));$("health-reveal-db").onclick=()=>reveal("db-password","health-db-password").catch(e=>alert(e.message));
   $("health-save").onclick=async()=>{const changed=id=>$(id).dataset.original===$(id).value?"":$(id).value;const body={healthPassword:$("health-new-password").value,nmsEnvironment:changed("health-nms-env"),nmsClientId:changed("health-nms-client"),nmsClientSecret:changed("health-nms-secret"),dbHost:changed("health-db-host"),dbPort:changed("health-db-port"),dbName:changed("health-db-name"),dbUser:changed("health-db-user"),dbPassword:changed("health-db-password")};$("health-save").disabled=true;$("health-save-status").textContent="Testing…";try{const data=await req("settings-save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});$("health-save-status").textContent=data.changed?.length?"Saved: "+data.changed.join(", "):"No changes.";settingsTouched=false;$("health-new-password").value="";await load(false);}catch(e){$("health-save-status").textContent=e.message;}finally{$("health-save").disabled=false;}};
   document.querySelectorAll("#health-settings-section input,#health-settings-section select").forEach(el=>{el.addEventListener("input",()=>settingsTouched=true);el.addEventListener("change",()=>settingsTouched=true);});
-  $("health-notam-section").addEventListener("toggle",()=>{if($("health-notam-section").open)loadNotams().catch(e=>alert(e.message));});$("health-logs-section").addEventListener("toggle",()=>{if($("health-logs-section").open&&!logFilesLoaded)loadLogFiles().catch(e=>{$("health-log-status").textContent=e.message;});});
-  req("session").then(data=>{if(data.authenticated){showDashboard();load(true);}else showLogin();}).catch(()=>showLogin("Health API unavailable."));setInterval(()=>{if(!document.hidden&&!$("health-dashboard").hidden)load(false);},30000);
+  $("health-latest-section").addEventListener("toggle",()=>{if($("health-latest-section").open)loadNotams().catch(e=>alert(e.message));});$("health-db-section").addEventListener("toggle",()=>{if($("health-db-section").open)load(false,false,true);});$("health-jobs-section").addEventListener("toggle",()=>{if($("health-jobs-section").open)load(false,false,true);});$("health-logs-section").addEventListener("toggle",()=>{if($("health-logs-section").open&&!logFilesLoaded)loadLogFiles().catch(e=>{$("health-log-status").textContent=e.message;});});
+  req("session").then(data=>{if(data.authenticated){showDashboard();load(false,true);}else showLogin();}).catch(()=>showLogin("Health API unavailable."));setInterval(()=>{if(!document.hidden&&!$("health-dashboard").hidden)load(false);},30000);
 })();
 </script>
 <script src="/i18n.js?v=1" defer></script><script src="/app.js?v=3" defer></script>
