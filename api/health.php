@@ -171,18 +171,36 @@ function healthRecentIssues(array $cron): array {
     usort($items,fn(array$a,array$b):int=>strtotime((string)($b['lastAt']??''))<=>strtotime((string)($a['lastAt']??'')));return array_slice($items,0,100);
 }
 function nmsLocal(PDO $db,string $environment,bool $includeCounts=true):array{
-    $state=[];try{$stmt=$db->prepare("SELECT source,environment,last_successful_sync,last_full_load,last_request_id,last_error,created_at,updated_at FROM notam_sync_state WHERE source='FAA_NMS' AND environment=:environment LIMIT 1");$stmt->execute(['environment'=>$environment]);$state=$stmt->fetch()?:[];}catch(Throwable $e){error_log('[health-nms-state] '.$e->getMessage());}
+    $state=[];$stateReadError=null;$countsError=null;try{$stmt=$db->prepare("SELECT source,environment,last_successful_sync,last_full_load,last_request_id,last_error,created_at,updated_at FROM notam_sync_state WHERE source='FAA_NMS' AND environment=:environment LIMIT 1");$stmt->execute(['environment'=>$environment]);$state=$stmt->fetch()?:[];}catch(Throwable $e){$stateReadError='NOTAM sync state could not be read from MariaDB.';error_log('[health-nms-state] '.$e->getMessage());}
     $counts=null;$latest=null;
-    if($includeCounts)try{$stmt=$db->prepare("SELECT COUNT(*) total_count,SUM(status<>'cancelled' AND (notam_type IS NULL OR notam_type<>'C') AND (effective_start IS NULL OR effective_start<=UTC_TIMESTAMP()) AND (effective_end_raw='PERM' OR effective_end IS NULL OR effective_end>=UTC_TIMESTAMP())) active_count,SUM(status='cancelled') cancelled_count,SUM(effective_start>UTC_TIMESTAMP() AND status<>'cancelled') future_count,SUM(effective_end IS NOT NULL AND effective_end<UTC_TIMESTAMP() AND UPPER(COALESCE(effective_end_raw,''))<>'PERM' AND status<>'cancelled') expired_count,SUM(UPPER(COALESCE(effective_end_raw,''))='PERM') permanent_count,MAX(last_updated) latest_update FROM notams WHERE source='FAA_NMS' AND environment=:environment");$stmt->execute(['environment'=>$environment]);$row=$stmt->fetch()?:[];$counts=['total'=>(int)($row['total_count']??0),'active'=>(int)($row['active_count']??0),'future'=>(int)($row['future_count']??0),'expired'=>(int)($row['expired_count']??0),'cancelled'=>(int)($row['cancelled_count']??0),'permanent'=>(int)($row['permanent_count']??0)];$latest=$row['latest_update']??null;}catch(Throwable $e){error_log('[health-nms-counts] '.$e->getMessage());}
+    if($includeCounts)try{$stmt=$db->prepare("SELECT COUNT(*) total_count,SUM(status<>'cancelled' AND (notam_type IS NULL OR notam_type<>'C') AND (effective_start IS NULL OR effective_start<=UTC_TIMESTAMP()) AND (effective_end_raw='PERM' OR effective_end IS NULL OR effective_end>=UTC_TIMESTAMP())) active_count,SUM(status='cancelled') cancelled_count,SUM(effective_start>UTC_TIMESTAMP() AND status<>'cancelled') future_count,SUM(effective_end IS NOT NULL AND effective_end<UTC_TIMESTAMP() AND UPPER(COALESCE(effective_end_raw,''))<>'PERM' AND status<>'cancelled') expired_count,SUM(UPPER(COALESCE(effective_end_raw,''))='PERM') permanent_count,MAX(last_updated) latest_update FROM notams WHERE source='FAA_NMS' AND environment=:environment");$stmt->execute(['environment'=>$environment]);$row=$stmt->fetch()?:[];$counts=['total'=>(int)($row['total_count']??0),'active'=>(int)($row['active_count']??0),'future'=>(int)($row['future_count']??0),'expired'=>(int)($row['expired_count']??0),'cancelled'=>(int)($row['cancelled_count']??0),'permanent'=>(int)($row['permanent_count']??0)];$latest=$row['latest_update']??null;}catch(Throwable $e){$countsError='NOTAM counts could not be read from MariaDB.';error_log('[health-nms-counts] '.$e->getMessage());}
     $last=trim((string)($state['last_successful_sync']??''));$age=null;if($last!==''){$ts=strtotime($last.' UTC');if($ts!==false)$age=max(0,time()-$ts);}$syncHealth='unknown';
-    $cronState=ycReadNmsState($environment);if(is_array($cronState)){$cronState['recentIssues']=healthRecentIssues($cronState);$cronState['recentIssueCount']=count($cronState['recentIssues']);}
+    $cronState=ycReadNmsState($environment)??[];
+    $issues=healthRecentIssues($cronState);
+    $databaseError=trim((string)($state['last_error']??''));
+    $errorAt=isset($state['updated_at'])?strtotime((string)$state['updated_at'].' UTC'):false;
+    if($databaseError!==''&&$errorAt!==false&&$errorAt>=time()-3*86400&&!in_array($databaseError,array_column($issues,'summary'),true)){
+        array_unshift($issues,['type'=>'database-sync-error','severity'=>'error','summary'=>$databaseError,'lastAt'=>gmdate('c',$errorAt),'occurrences'=>1]);
+    }
+    $cronState['recentIssues']=array_slice($issues,0,100);$cronState['recentIssueCount']=count($cronState['recentIssues']);
+    $rateLimit=['lastBulkAttemptAt'=>null,'nextBulkAllowedAt'=>null,'lastDataAttemptAt'=>null,'nextDataAllowedAt'=>null,'error'=>null];
+    try{
+        $guardPath=ycRuntimeStatePath('nms_pull_limits_'.$environment.'.json');$guard=ycRuntimeReadJson($guardPath);
+        if(is_file($guardPath)&&(!is_int($guard['lastBulkAt']??null)||!is_int($guard['lastDataAt']??null)))$rateLimit['error']='FAA request limit state is unreadable.';
+        else{
+            $bulk=$guard['lastBulkAt']??0;$data=$guard['lastDataAt']??0;
+            if($bulk>0){$rateLimit['lastBulkAttemptAt']=gmdate('c',$bulk);$rateLimit['nextBulkAllowedAt']=gmdate('c',$bulk+86400);}
+            if($data>0){$rateLimit['lastDataAttemptAt']=gmdate('c',$data);$rateLimit['nextDataAllowedAt']=gmdate('c',$data+180);}
+        }
+    }catch(Throwable){$rateLimit['error']='FAA request limit state could not be read.';}
     $mode=(string)($cronState['mode']??'');
     $initializing=in_array($mode,['initial-download','initial-load','recovery-full-load'],true)&&empty($cronState['complete']);
     $hasBaseline=!empty($state['last_full_load']);
     $cronStamp=isset($cronState['updatedAt'])?strtotime((string)$cronState['updatedAt']):false;
     $cronAge=$cronStamp===false?null:max(0,time()-$cronStamp);
-    if($environment!=='production')$syncHealth='error';
+    if($environment!=='production'||$stateReadError!==null||$rateLimit['error']!==null)$syncHealth='error';
     elseif(($cronState['ok']??null)===false&&empty($cronState['rateLimitedLocally']))$syncHealth='error';
+    elseif($initializing&&$cronAge!==null&&$cronAge<=900&&!empty($cronState['rateLimitedLocally']))$syncHealth='waiting';
     elseif($initializing&&$cronAge!==null&&$cronAge<=900)$syncHealth=$hasBaseline?'recovering':'initializing';
     elseif(!empty($state['last_error']))$syncHealth='error';
     elseif(!$hasBaseline)$syncHealth=$initializing?'delayed':'not-initialized';
@@ -192,7 +210,7 @@ function nmsLocal(PDO $db,string $environment,bool $includeCounts=true):array{
     elseif($age>900||$cronAge>900)$syncHealth='delayed';
     elseif(!empty($cronState['running']))$syncHealth='syncing';
     elseif(($cronState['ok']??null)===true||!empty($cronState['rateLimitedLocally']))$syncHealth='ok';
-    return['state'=>$state,'counts'=>$counts,'countsAt'=>$counts===null?null:gmdate('c'),'latestNotamUpdate'=>$latest,'syncAgeSeconds'=>$age,'syncHealth'=>$syncHealth,'cronState'=>$cronState];
+    return['state'=>$state,'counts'=>$counts,'countsAt'=>$counts===null?null:gmdate('c'),'latestNotamUpdate'=>$latest,'syncAgeSeconds'=>$age,'syncHealth'=>$syncHealth,'cronState'=>$cronState,'rateLimit'=>$rateLimit,'stateReadError'=>$stateReadError,'countsError'=>$countsError];
 }
 function temporaryCacheStats():array{
     $tmp=rtrim(sys_get_temp_dir(),DIRECTORY_SEPARATOR);$result=[];$started=microtime(true);$visited=0;
@@ -200,8 +218,13 @@ function temporaryCacheStats():array{
 }
 function jobs(array $local,bool $includeDetails=false):array{
     $cron=is_array($local['cronState']??null)?$local['cronState']:[];$updated=trim((string)($cron['updatedAt']??''));$age=null;if($updated!==''){$ts=strtotime($updated);if($ts!==false)$age=max(0,time()-$ts);}
-    $status=$age===null?'unknown':($age<=900?'ok':($age<=1800?'warning':'error'));if(($cron['ok']??null)===false&&!($cron['rateLimitedLocally']??false))$status='error';elseif((int)($cron['recentIssueCount']??0)>0&&$status==='ok')$status='warning';
-    return['cron'=>['status'=>$status,'updatedAt'=>$updated?:null,'ageSeconds'=>$age,'mode'=>$cron['mode']??null,'ok'=>$cron['ok']??null,'running'=>$cron['running']??null,'processed'=>$cron['processed']??null,'received'=>$cron['received']??null,'skipped'=>$cron['skipped']??null,'geometryWarnings'=>$cron['geometryWarnings']??null,'recentIssueCount'=>$cron['recentIssueCount']??0,'progressPercent'=>$cron['progressPercent']??null,'error'=>$cron['error']??null,'schedule'=>'*/5 * * * *'],'temporaryCaches'=>$includeDetails?temporaryCacheStats():null,'lastCacheCleanup'=>$cron['cacheCleanup']??null,'metarTafStorage'=>'disabled; fresh upstream response on every query','notamRetention'=>['days'=>3],'logRetention'=>['days'=>3]];
+    $status=$age===null?'unknown':($age<=900?'ok':($age<=1800?'warning':'error'));
+    if(($cron['ok']??null)===false&&empty($cron['rateLimitedLocally']))$status='error';
+    elseif($age!==null&&$age<=900&&!empty($cron['running']))$status='syncing';
+    elseif($age!==null&&$age<=900&&!empty($cron['rateLimitedLocally']))$status='waiting';
+    elseif($age!==null&&$age<=900&&!empty($cron['pausedForNextCron']))$status='warning';
+    elseif($status==='ok'&&(($cron['ok']??null)!==true||(int)($cron['recentIssueCount']??0)>0))$status='warning';
+    return['cron'=>['status'=>$status,'updatedAt'=>$updated?:null,'ageSeconds'=>$age,'mode'=>$cron['mode']??null,'ok'=>$cron['ok']??null,'running'=>$cron['running']??null,'processed'=>$cron['processed']??null,'batchProcessed'=>$cron['batchProcessed']??null,'received'=>$cron['received']??null,'skipped'=>$cron['skipped']??null,'geometryWarnings'=>$cron['geometryWarnings']??null,'recentIssueCount'=>$cron['recentIssueCount']??0,'progressPercent'=>$cron['progressPercent']??null,'phase'=>$cron['phase']??null,'format'=>$cron['format']??null,'retryAt'=>$cron['retryAt']??null,'waitKind'=>$cron['waitKind']??null,'requestId'=>$cron['requestId']??null,'error'=>$local['state']['last_error']??$cron['error']??null,'schedule'=>'*/5 * * * *'],'temporaryCaches'=>$includeDetails?temporaryCacheStats():null,'lastCacheCleanup'=>$cron['cacheCleanup']??null,'metarTafStorage'=>'disabled; fresh upstream response on every query','notamRetention'=>['days'=>3],'logRetention'=>['days'=>3]];
 }
 function baseUrl():string{return'https://yulcaribe.com';}
 function httpProbe(string$url,bool$head=false,int$timeout=10):array{
@@ -240,7 +263,22 @@ function saveSettings(array$body):array{
     if(!$changed)return[];$tmp=$path.'.tmp.'.getmypid();$php="<?php\nreturn ".var_export($cfg,true).";\n";if(@file_put_contents($tmp,$php,LOCK_EX)===false)throw new RuntimeException('Configuration write failed.');@chmod($tmp,0600);if(!@rename($tmp,$path)){@unlink($tmp);throw new RuntimeException('Configuration update failed.');}healthLog('INFO','Health settings changed.',['keys'=>$changed]);return$changed;
 }
 function revealSecret(string$kind,string$password):string{if(!verifyPassword($password)){usleep(250000);throw new RuntimeException('Password verification failed.');}$cfg=loadConfig();$nms=is_array($cfg['nms']??null)?$cfg['nms']:[];if($kind==='db-password')return(string)($cfg['password']??'');if($kind==='faa-client-secret')return(string)(getenv('NMS_CLIENT_SECRET')?:($nms['client_secret']??''));throw new RuntimeException('Unknown secret.');}
-function runDeltaCron():array{$db=pdo();$cfg=nmsConfig();$environment=$cfg['environment'];$stmt=$db->prepare("SELECT last_full_load FROM notam_sync_state WHERE source='FAA_NMS' AND environment=:environment LIMIT 1");$stmt->execute(['environment'=>$environment]);$lastFull=$stmt->fetchColumn();$countStmt=$db->prepare("SELECT COUNT(*) FROM notams WHERE source='FAA_NMS' AND environment=:environment");$countStmt->execute(['environment'=>$environment]);$count=(int)$countStmt->fetchColumn();if($count===0||!$lastFull)throw new RuntimeException('FAA baseline is not ready; scheduled cron must complete Initial Load first.');$current=nmsLocal($db,$environment,false);if(!in_array($current['syncHealth'],['ok','delayed'],true)||($current['syncAgeSeconds']??PHP_INT_MAX)>22*3600||!empty($current['cronState']['running']))throw new RuntimeException('Scheduled cron must complete recovery or the current run first.');if(!function_exists('exec'))throw new RuntimeException('Server does not allow manual cron execution.');$output=[];$code=1;$command=escapeshellarg(PHP_BINARY).' '.escapeshellarg(__DIR__.'/cron.php').' 2>&1';@exec($command,$output,$code);if($code!==0)throw new RuntimeException('NMS cron run failed.');$local=nmsLocal($db,$environment);healthLog('INFO','Manual NMS delta completed.',['environment'=>$environment]);return['ok'=>true,'cronState'=>$local['cronState'],'syncHealth'=>$local['syncHealth'],'syncAgeSeconds'=>$local['syncAgeSeconds']];}
+function runDeltaCron():array{
+    $db=pdo();$environment=nmsConfig()['environment'];$current=nmsLocal($db,$environment,false);
+    $refuse=static fn(string $message):array=>['ok'=>true,'started'=>false,'success'=>false,'message'=>$message];
+    if(empty($current['state']['last_full_load'])||!in_array($current['syncHealth'],['ok','delayed','stale'],true)||($current['syncAgeSeconds']??PHP_INT_MAX)>22*3600||!empty($current['cronState']['running']))return $refuse('Scheduled cron must complete Initial Load or recovery first.');
+    $next=$current['rateLimit']['nextDataAllowedAt']??null;
+    if(is_string($next)&&strtotime($next)>time())return $refuse('FAA request limit: next data pull is allowed at '.$next.'.');
+    if(!function_exists('exec')||!is_executable('/usr/local/bin/php'))return $refuse('Manual PHP CLI execution is unavailable. The scheduled cPanel cron remains the primary update mechanism.');
+    if(session_status()===PHP_SESSION_ACTIVE)session_write_close();
+    $before=$current['cronState']['runId']??null;$output=[];$code=1;
+    @exec(escapeshellarg('/usr/local/bin/php').' '.escapeshellarg(__DIR__.'/cron.php').' 2>&1',$output,$code);
+    $local=nmsLocal($db,$environment,false);$after=$local['cronState'];
+    if(empty($after['runId'])||$after['runId']===$before)return $refuse('No new cron run was recorded. Another cron may already be running.');
+    $success=$code===0&&($after['ok']??null)===true&&($after['mode']??'')==='delta';
+    $message=$success?'Delta Sync completed.':(string)($local['state']['last_error']??$after['message']??$after['error']??'Delta Sync was not completed; check the current cron status.');
+    return ['ok'=>true,'started'=>true,'success'=>$success,'message'=>$message,'cronState'=>$after,'syncHealth'=>$local['syncHealth'],'syncAgeSeconds'=>$local['syncAgeSeconds']];
+}
 
 if((int)($_SERVER['CONTENT_LENGTH']??0)>16384)out(413,['ok'=>false,'error'=>'Request body too large.']);$action=strtolower(trim((string)($_GET['action']??'session')));
 try{

@@ -626,6 +626,7 @@ function listSyncInfo(PDO $pdo): array {
     $cronStamp=isset($cron['updatedAt'])?strtotime((string)$cron['updatedAt']):false;
     $cronAge=$cronStamp===false?null:max(0,time()-$cronStamp);
     if((($cron['ok']??null)===false&&empty($cron['rateLimitedLocally']))||($cron['skipped']??0)>0)$status='error';
+    elseif($loading&&$cronAge!==null&&$cronAge<=900&&!empty($cron['rateLimitedLocally']))$status='waiting';
     elseif($loading&&$cronAge!==null&&$cronAge<=900)$status=$baseline?'recovering':'initializing';
     elseif(!empty($state['last_error']))$status='error';
     elseif(!$baseline)$status=$loading?'stale':'not-initialized';

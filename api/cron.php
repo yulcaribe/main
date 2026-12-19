@@ -105,6 +105,60 @@ function nmsAccessToken(bool $forceRefresh = false): array {
     return ['ok' => true, 'access_token' => $token, 'expires_at' => time() + ($expiresIn > 0 ? $expiresIn : 1799), 'cache' => false];
 }
 
+// Persist attempt time before contacting the data endpoint, including failed pulls.
+final class NmsPullWait extends RuntimeException {
+    public function __construct(public int $retryAt,public string $kind){parent::__construct(($kind==='bulk'?'FAA bulk pull':'FAA data pull').' is not due until '.gmdate('Y-m-d\TH:i:s\Z',$retryAt).'.');}
+}
+function nmsSafeError(string $message):string{
+    $message=preg_replace('~https?://[^\s<>"\']+|/(?:nmsapi/)?v1/content/[^\s<>"\']+~i','[redacted URL]',$message)??$message;
+    $message=preg_replace('/\bBearer\s+[A-Za-z0-9._~+\/=-]+/i','Bearer [redacted]',$message)??$message;
+    return substr(trim(preg_replace('/[\x00-\x1f\x7f]+/',' ',$message)??$message),0,1200);
+}
+function nmsPullGuardPath(string $environment):string{return ycRuntimeStatePath('nms_pull_limits_'.$environment.'.json');}
+function nmsInitPullGuard(PDO $pdo,string $environment,array $sync):void{
+    $path=nmsPullGuardPath($environment);
+    if(is_file($path)){if(!is_array(ycRuntimeReadJson($path)))throw new RuntimeException('FAA request limit state is unreadable; no data request was sent.');return;}
+    $old=ycReadNmsState($environment)??[];$mode=(string)($old['mode']??'');
+    $oldAt=isset($old['updatedAt'])?strtotime((string)$old['updatedAt']):false;
+    $bulk=isset($sync['last_full_load'])?strtotime((string)$sync['last_full_load'].' UTC'):false;
+    $last=isset($sync['last_successful_sync'])?strtotime((string)$sync['last_successful_sync'].' UTC'):false;
+    if(in_array($mode,['initial-download','initial-load','recovery-full-load'],true)&&$oldAt!==false)$bulk=max((int)$bulk,$oldAt);
+    if(preg_match('/full load|initial load/i',(string)($sync['last_error']??''))){
+        $errorAt=isset($sync['updated_at'])?strtotime((string)$sync['updated_at'].' UTC'):false;
+        if($errorAt!==false)$bulk=max((int)$bulk,$errorAt);
+    }
+    $data=max((int)$last,(int)$oldAt,(int)$bulk);
+    ycRuntimeWriteJson($path,['lastBulkAt'=>max(0,(int)$bulk),'lastDataAt'=>max(0,$data)]);
+}
+function nmsPullLimits(string $environment):array{
+    $state=ycRuntimeReadJson(nmsPullGuardPath($environment));
+    if(!is_array($state)||!is_int($state['lastBulkAt']??null)||!is_int($state['lastDataAt']??null))throw new RuntimeException('FAA request limit state is invalid; no request was sent.');
+    return $state;
+}
+function nmsReservePull(string $environment,bool $bulk=false):void{
+    $state=nmsPullLimits($environment);$now=time();
+    $nextData=$state['lastDataAt']+180;$nextBulk=$state['lastBulkAt']+86400;
+    if($bulk&&$nextBulk>$now)throw new NmsPullWait($nextBulk,'bulk');
+    if($nextData>$now)throw new NmsPullWait($nextData,'data');
+    $auth=nmsAccessToken(false);
+    if(!($auth['ok']??false))throw new RuntimeException('FAA authentication failed: '.nmsSafeError((string)($auth['error']??'No access token.')));
+    $now=time();$state['lastDataAt']=$now;if($bulk)$state['lastBulkAt']=$now;
+    ycRuntimeWriteJson(nmsPullGuardPath($environment),$state);
+}
+function nmsWaitResult(NmsPullWait $e,string $environment,array $extra=[]):array{
+    return $extra+['ok'=>false,'rateLimitedLocally'=>true,'environment'=>$environment,'retryAt'=>gmdate('Y-m-d\TH:i:s\Z',$e->retryAt),'retryAfterSeconds'=>max(1,$e->retryAt-time()),'waitKind'=>$e->kind,'error'=>$e->getMessage()];
+}
+function nmsResponseSuccess(mixed $api):bool{
+    return is_array($api)&&is_string($api['status']??null)&&strcasecmp($api['status'],'Success')===0&&empty($api['errors'])&&empty($api['error'])&&is_array($api['data']??null);
+}
+function nmsResponseError(mixed $api,string $fallback,?string $requestId=null):string{
+    $messages=[];
+    if(is_array($api))foreach(array_slice(is_array($api['errors']??null)?$api['errors']:[],0,5) as $entry){
+        if(is_array($entry)&&is_scalar($entry['message']??null))$messages[]=nmsSafeError((string)$entry['message']);
+    }
+    return $fallback.($messages?': '.implode('; ',$messages):'').($requestId?' [request '.$requestId.']':'');
+}
+
 function nmsGet(string $path, array $query = [], ?string $responseFormat = 'GEOJSON', bool $retryAuth = true): array {
     $cfg = nmsPrivateConfig();
     $auth = nmsAccessToken(false);
@@ -118,10 +172,11 @@ function nmsGet(string $path, array $query = [], ?string $responseFormat = 'GEOJ
         if (!in_array($format, ['AIXM', 'GEOJSON'], true)) return ['ok' => false, 'status' => 400, 'error' => 'Invalid nmsResponseFormat.'];
         $headers[] = 'nmsResponseFormat: ' . $format;
     }
-    $ch = curl_init($url);
+    $requestId=null;$ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_HEADERFUNCTION => static function($ch,string $line) use (&$requestId):int {if(stripos($line,'x-request-id:')===0){$id=trim(substr($line,13));if(preg_match('/^[A-Za-z0-9_.-]{1,150}$/D',$id))$requestId=$id;}return strlen($line);},
         CURLOPT_MAXREDIRS => 3,
         CURLOPT_CONNECTTIMEOUT => 8,
         CURLOPT_TIMEOUT => $cfg['timeout'],
@@ -141,10 +196,18 @@ function nmsGet(string $path, array $query = [], ?string $responseFormat = 'GEOJ
         if (!($fresh['ok'] ?? false)) return $fresh;
         return nmsGet($path, $query, $responseFormat, false);
     }
-    if ($errno !== 0 || $body === false || $status < 200 || $status >= 300) return ['ok' => false, 'status' => $status ?: 502, 'error' => $error !== '' ? $error : ('NMS HTTP ' . $status)];
+    if($status===401&&!$retryAuth)@unlink(nmsTokenCachePath($cfg));
+    if ($errno !== 0 || $body === false || $status < 200 || $status >= 300) {
+        $decoded=is_string($body)?json_decode($body,true):null;
+        $message='FAA NMS HTTP '.($status?:502);
+        if(is_array($decoded)&&is_string($decoded['message']??null))$message.=': '.nmsSafeError($decoded['message']);
+        elseif($errno!==0)$message.=' (cURL error '.$errno.')';
+        if($requestId)$message.=' [request '.$requestId.']';
+        return ['ok'=>false,'status'=>$status?:502,'requestId'=>$requestId,'error'=>$message];
+    }
     $decoded = json_decode((string)$body, true);
     $isJson = is_array($decoded) || trim((string)$body) === 'null';
-    return ['ok' => true, 'status' => $status, 'contentType' => $contentType, 'data' => $isJson ? $decoded : null, 'body' => $isJson ? null : (string)$body];
+    return ['ok' => true, 'status' => $status, 'contentType' => $contentType, 'requestId'=>$requestId, 'data' => $isJson ? $decoded : null, 'body' => $isJson ? null : (string)$body];
 }
 
 function nmsDownloadToFile(string $path, string $destination, bool $retryAuth = true): array {
@@ -426,11 +489,14 @@ function nmsRunDeltaSync(int $bootstrapLookbackSeconds=600, ?string $recoverySin
     $cfg=nmsPrivateConfig();$environment=$cfg['env'];$pdo=nmsDb();$state=nmsSyncState($pdo,$environment);$now=new DateTimeImmutable('now',new DateTimeZone('UTC'));$last=$state['last_successful_sync']??null;
     if($recoverySince!==null){$since=new DateTimeImmutable($recoverySince,new DateTimeZone('UTC'));$age=$now->getTimestamp()-$since->getTimestamp();if($age<0||$age>23*3600)throw new RuntimeException('Recovery snapshot is outside the safe delta window.');}
     elseif($last){$cursor=new DateTimeImmutable((string)$last,new DateTimeZone('UTC'));$age=$now->getTimestamp()-$cursor->getTimestamp();if($environment==='production'&&$age<180)return['ok'=>false,'rateLimitedLocally'=>true,'environment'=>$environment,'lastSuccessfulSync'=>$last,'retryAfterSeconds'=>max(1,180-$age),'error'=>'Production delta sync is limited locally to one pull every 3 minutes.'];if($age>23*3600){$msg='Delta cursor is older than the safe NMS 24-hour window; a full recovery load is required.';nmsStoreSyncError($pdo,$environment,$msg);return['ok'=>false,'needsFullLoad'=>true,'environment'=>$environment,'lastSuccessfulSync'=>$last,'error'=>$msg];}$since=$cursor->modify('-120 seconds');}else{$bootstrapLookbackSeconds=max(60,min(3600,$bootstrapLookbackSeconds));$since=$now->modify('-'.$bootstrapLookbackSeconds.' seconds');}
-    $sinceIso=$since->format('Y-m-d\TH:i:s\Z');$syncThrough=$now->format('Y-m-d H:i:s');$result=nmsGet('/notams',['lastUpdatedDate'=>$sinceIso],'GEOJSON');if(!($result['ok']??false)){$msg=(string)($result['error']??'FAA NMS delta request failed.');nmsStoreSyncError($pdo,$environment,$msg);return['ok'=>false,'environment'=>$environment,'since'=>$sinceIso,'upstreamStatus'=>$result['status']??null,'error'=>$msg];}
+    $sinceIso=$since->format('Y-m-d\TH:i:s\Z');$syncThrough=$now->format('Y-m-d H:i:s');
+    try{nmsReservePull($environment);}catch(NmsPullWait $e){return nmsWaitResult($e,$environment);}
+    $result=nmsGet('/notams',['lastUpdatedDate'=>$sinceIso],'GEOJSON',false);$GLOBALS['nmsRequestId']=$result['requestId']??null;if(!($result['ok']??false)){$msg=(string)($result['error']??'FAA NMS delta request failed.');nmsStoreSyncError($pdo,$environment,$msg);return['ok'=>false,'environment'=>$environment,'since'=>$sinceIso,'upstreamStatus'=>$result['status']??null,'requestId'=>$result['requestId']??null,'error'=>$msg];}
     $api=$result['data']??null;
-    if (!is_array($api) || (isset($api['status']) && (!is_scalar($api['status']) || preg_match('/error|fail|partial|^[45][0-9]{2}$/i',(string)$api['status']))) || !empty($api['errors']) || !empty($api['error']) || !empty($api['data']['hasMore']) || !empty($api['data']['nextPage']) || !empty($api['data']['nextPageToken']) || !empty($api['data']['truncated']) || !empty($api['data']['partial']) || !empty($api['hasMore']) || !empty($api['nextPage']) || !is_array($api['data']??null) || !array_key_exists('geojson',$api['data']) || !is_array($api['data']['geojson']) || !array_is_list($api['data']['geojson'])) {
-        nmsStoreSyncError($pdo,$environment,'NMS delta response schema invalid; cursor was not advanced.');
-        return ['ok'=>false,'environment'=>$environment,'since'=>$sinceIso,'error'=>'Invalid NMS delta response.'];
+    if (!nmsResponseSuccess($api) || !empty($api['data']['hasMore']) || !empty($api['data']['nextPage']) || !empty($api['data']['nextPageToken']) || !empty($api['data']['truncated']) || !empty($api['data']['partial']) || !empty($api['hasMore']) || !empty($api['nextPage']) || !is_array($api['data']??null) || !array_key_exists('geojson',$api['data']) || !is_array($api['data']['geojson']) || !array_is_list($api['data']['geojson'])) {
+        $msg=nmsResponseError($api,'Invalid FAA delta response; cursor was not advanced',$result['requestId']??null);
+        nmsStoreSyncError($pdo,$environment,$msg);
+        return ['ok'=>false,'environment'=>$environment,'since'=>$sinceIso,'requestId'=>$result['requestId']??null,'error'=>$msg];
     }
     $features=$api['data']['geojson'];
     foreach(['totalCount','totalRecords','numberReturned']as$key){
@@ -462,7 +528,7 @@ function nmsRunDeltaSync(int $bootstrapLookbackSeconds=600, ?string $recoverySin
             $processed++;
         }
         $references=nmsApplyCancellationReferences($pdo,array_values($cancellations),$environment,$now);
-        $requestId=nmsStoreShortText($api['requestId']??$api['requestID']??$api['request_id']??null,150);
+        $requestId=nmsStoreShortText($result['requestId']??$api['requestId']??$api['requestID']??$api['request_id']??null,150);
         $completedAt=$completeBaseline?gmdate('Y-m-d H:i:s'):null;
         $s=$pdo->prepare("UPDATE notam_sync_state SET last_successful_sync=:sync,last_request_id=:rid,last_error=NULL".($completeBaseline?",last_full_load=:completed":"")." WHERE source='FAA_NMS' AND environment=:environment");
         $syncParams=['sync'=>$syncThrough,'rid'=>$requestId,'environment'=>$environment];
@@ -471,16 +537,26 @@ function nmsRunDeltaSync(int $bootstrapLookbackSeconds=600, ?string $recoverySin
         $pdo->commit();
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();
-        nmsStoreSyncError($pdo,$environment,'Local NOTAM sync failed: '.$e->getMessage());
-        return ['ok'=>false,'environment'=>$environment,'since'=>$sinceIso,'error'=>'Local NOTAM sync failed.','detail'=>$environment==='staging'?$e->getMessage():null,'rawArchiveFailures'=>$rawArchiveFailures];
+        nmsStoreSyncError($pdo,$environment,'Local NOTAM sync failed: '.nmsSafeError($e->getMessage()));
+        return ['ok'=>false,'environment'=>$environment,'since'=>$sinceIso,'error'=>'Local NOTAM sync failed.','detail'=>nmsSafeError($e->getMessage()),'rawArchiveFailures'=>$rawArchiveFailures];
     }
     if($rawArchiveFailures>0)nmsCronLog('WARNING raw NMS archive write failures: '.$rawArchiveFailures);
-    try{$cleanup=nmsCleanupOldNotams($pdo,$environment,3,false);}catch(Throwable$e){$cleanup=['ok'=>false,'retentionDays'=>3,'error'=>$e->getMessage()];}
+    try{$cleanup=$recoverySince!==null&&!$completeBaseline?['ok'=>true,'skipped'=>true]:nmsCleanupOldNotams($pdo,$environment,3,false);}catch(Throwable$e){$cleanup=['ok'=>false,'retentionDays'=>3,'error'=>$e->getMessage()];}
     try{$geometryDiagnostics=nmsGeometryDiagnostics($pdo,$environment,$geometryIssues);}catch(Throwable$e){$geometryDiagnostics=['unresolvedCount'=>$geometryWarnings,'unresolved'=>$geometryIssues,'error'=>'Geometry diagnostics failed.'];nmsCronLog('WARNING geometry diagnostics: '.$e->getMessage());}
-    return['ok'=>true,'environment'=>$environment,'since'=>$sinceIso,'syncThrough'=>$syncThrough.'Z','baselineCompletedAt'=>$completedAt,'upstreamStatus'=>$result['status']??200,'apiStatus'=>$api['status']??null,'received'=>count($features),'processed'=>$processed,'skipped'=>$skipped,'olderReplayed'=>$replayed,'geometryWarnings'=>$geometryWarnings,'geometryIssues'=>$geometryIssues,'geometryDiagnostics'=>$geometryDiagnostics,'rawArchiveFailures'=>$rawArchiveFailures,'cancellationTargets'=>array_values(array_unique(array_column($references['byEvent'],'ident'))),'referenceResolution'=>$references['diagnostics'],'retentionCleanup'=>$cleanup];
+    return['ok'=>true,'environment'=>$environment,'since'=>$sinceIso,'syncThrough'=>$syncThrough.'Z','baselineCompletedAt'=>$completedAt,'requestId'=>$requestId,'upstreamStatus'=>$result['status']??200,'apiStatus'=>$api['status']??null,'received'=>count($features),'processed'=>$processed,'skipped'=>$skipped,'olderReplayed'=>$replayed,'geometryWarnings'=>$geometryWarnings,'geometryIssues'=>$geometryIssues,'geometryDiagnostics'=>$geometryDiagnostics,'rawArchiveFailures'=>$rawArchiveFailures,'cancellationTargets'=>array_values(array_unique(array_column($references['byEvent'],'ident'))),'referenceResolution'=>$references['diagnostics'],'retentionCleanup'=>$cleanup];
 }
 
-function nmsFullContentApiPath(string $url):string{$url=trim($url);if($url==='')throw new RuntimeException('NMS initial load content URL is empty.');$path=preg_match('#^https?://#i',$url)?(string)parse_url($url,PHP_URL_PATH):$url;if(!str_starts_with($path,'/'))$path='/'.$path;if(str_starts_with($path,'/nmsapi/v1/'))return substr($path,strlen('/nmsapi/v1'));if(str_starts_with($path,'/v1/'))return substr($path,strlen('/v1'));if(str_starts_with($path,'/content/'))return$path;throw new RuntimeException('Unexpected NMS initial load content path.');}
+function nmsFullContentApiPath(string $url):string{
+    $url=trim($url);$path=$url;
+    if(preg_match('#^https?://#i',$url)){
+        $parts=parse_url($url);$host=parse_url(nmsPrivateConfig()['host'],PHP_URL_HOST);
+        if(!is_array($parts)||($parts['scheme']??'')!=='https'||strcasecmp((string)($parts['host']??''),(string)$host)!==0||isset($parts['user'])||isset($parts['pass'])||isset($parts['query'])||isset($parts['fragment'])||(isset($parts['port'])&&$parts['port']!==443))throw new RuntimeException('Unexpected FAA initial load content URL.');
+        $path=(string)($parts['path']??'');
+    }
+    foreach(['/nmsapi/v1','/v1']as$prefix)if(str_starts_with($path,$prefix.'/content/')){$path=substr($path,strlen($prefix));break;}
+    if(!preg_match('#^/content/[A-Za-z0-9_.~%+=/-]+$#D',$path)||preg_match('~(?:^|/)\.{1,2}(?:/|$)|[\\\\\x00-\x20]~',rawurldecode($path)))throw new RuntimeException('Unexpected FAA initial load content path.');
+    return $path;
+}
 function nmsFullWritePayload(string $payload,string $path):void{if(@file_put_contents($path,$payload,LOCK_EX)===false)throw new RuntimeException('NMS initial load temporary file could not be written.');}
 function nmsFullMaterializeXml(string $inputPath): string {
     $fh=@fopen($inputPath,'rb');if(!$fh)throw new RuntimeException('Snapshot download could not be opened.');
@@ -536,130 +612,339 @@ function nmsFullNormalizeMessage(string$xml,string$environment,array$namespaces=
 function nmsFullProgressPath(string$environment):string{return nmsCacheDir().DIRECTORY_SEPARATOR.'initial_progress_'.$environment.'.json';}
 function nmsFullReadProgress(string$environment):?array{$path=nmsFullProgressPath($environment);if(!is_file($path))return null;$raw=@file_get_contents($path);$data=$raw===false?null:json_decode($raw,true);if(!is_array($data)||empty($data['xmlPath'])||!is_file((string)$data['xmlPath']))return null;return$data;}
 function nmsFullWriteProgress(string$environment,array$state):void{ycRuntimeWriteJson(nmsFullProgressPath($environment),$state);}
-function nmsFullSnapshotInfo(string $xmlPath): array {
-    $fh=@fopen($xmlPath,'rb');if(!$fh)throw new RuntimeException('Snapshot could not be read.');
-    try{$head=fread($fh,262144);$size=(int)filesize($xmlPath);fseek($fh,max(0,$size-8192));$tail=stream_get_contents($fh,8192);}finally{fclose($fh);}
-    if(!is_string($head)||!is_string($tail)||stripos($head,'<!DOCTYPE')!==false||stripos($head,'<!ENTITY')!==false)throw new RuntimeException('Invalid snapshot XML header.');
-    $head=preg_replace('/^\xEF\xBB\xBF/','',$head)??$head;
-    $clean=preg_replace('/<\?.*?\?>|<!--.*?-->/s','',$head);
-    if(!is_string($clean)||!preg_match('/^\s*<((?:[A-Za-z_][\w.-]*:)?FeatureCollection)\b([^>]*)>/s',$clean,$m)){
-        $rootName=is_string($clean)&&preg_match('/^\s*<([A-Za-z_][A-Za-z0-9_.:-]*)/',$clean,$rootMatch)?$rootMatch[1]:'not XML';
-        throw new RuntimeException('Snapshot FeatureCollection header missing (root: '.$rootName.').');
+// Stream the complete document. SOAP is the documented legacy IL envelope.
+function nmsFullSnapshotInfo(string $xmlPath,string $environment):array{
+    if(!class_exists(XMLReader::class))throw new RuntimeException('PHP XMLReader extension is required for FAA SOAP Initial Load.');
+    $recordsPath=$xmlPath.'.records';$tmp=$recordsPath.'.tmp';
+    if(is_link($recordsPath)||is_link($tmp))throw new RuntimeException('Unsafe snapshot record path.');
+    $out=@fopen($tmp,'wb');if(!$out)throw new RuntimeException('Snapshot record spool could not be opened.');
+    $reader=new XMLReader();$previous=libxml_use_internal_errors(true);libxml_clear_errors();
+    $root=null;$soap=false;$bodyDepth=null;$bodySeen=false;$bodyClosed=false;$rootClosed=false;$scopes=[];$count=0;$collections=[];$declaredTotal=0;$covered=0;$allDeclared=true;$allStamped=true;$stamps=[];$lastBeat=time();$shape=[];
+    try{
+        if(!$reader->open($xmlPath,null,LIBXML_NONET|LIBXML_COMPACT))throw new RuntimeException('FAA snapshot XML could not be opened.');
+        $reader->setParserProperty(XMLReader::LOADDTD,false);$reader->setParserProperty(XMLReader::SUBST_ENTITIES,false);
+        while($reader->read()){
+            $type=$reader->nodeType;$depth=$reader->depth;$name=$reader->localName;
+            if($type===XMLReader::DOC_TYPE||$type===XMLReader::ENTITY_REF)throw new RuntimeException('Snapshot contains a prohibited DTD or entity.');
+            if($type===XMLReader::END_ELEMENT){
+                if(isset($collections[$depth])){
+                    $col=$collections[$depth];unset($collections[$depth]);
+                    if($col['declared']!==null&&$col['declared']!==$col['actual'])throw new RuntimeException('FAA FeatureCollection count differs from its AIXM message count.');
+                    if($col['declared']===null)$allDeclared=false;else $declaredTotal+=$col['declared'];
+                    if($col['stamp']===null)$allStamped=false;else $stamps[]=$col['stamp'];
+                    $covered+=$col['actual'];
+                }
+                if($soap&&$bodyDepth===$depth&&$name==='Body'){$bodyClosed=true;$bodyDepth=null;}
+                if($depth===0)$rootClosed=true;
+                continue;
+            }
+            if($type!==XMLReader::ELEMENT)continue;
+            if(count($shape)<20&&$depth<=5&&!in_array($reader->name,$shape,true))$shape[]=$reader->name;
+            $scope=$scopes[$depth-1]??[];
+            $empty=$reader->isEmptyElement;$namespace=$reader->namespaceURI;
+            if($reader->hasAttributes){
+                $reader->moveToFirstAttribute();
+                do{if($reader->name==='xmlns'||$reader->prefix==='xmlns')$scope[$reader->name]=$reader->value;}while($reader->moveToNextAttribute());
+                $reader->moveToElement();
+            }
+            $scopes[$depth]=$scope;
+            if($depth===0){
+                if($root!==null)throw new RuntimeException('Snapshot has multiple XML roots.');
+                $root=$name;
+                $soap=$name==='Envelope'&&in_array($namespace,['http://schemas.xmlsoap.org/soap/envelope/','http://www.w3.org/2003/05/soap-envelope'],true);
+                if(!$soap&&$name!=='FeatureCollection')throw new RuntimeException('Unsupported FAA snapshot root: '.$reader->name.'.');
+                if($empty)throw new RuntimeException('FAA snapshot root is empty.');
+            }
+            if($soap&&$depth===1&&$name==='Body'&&in_array($namespace,['http://schemas.xmlsoap.org/soap/envelope/','http://www.w3.org/2003/05/soap-envelope'],true)){
+                if($bodySeen||$empty)throw new RuntimeException('FAA SOAP Body is empty or duplicated.');
+                $bodySeen=true;$bodyDepth=$depth;
+            }
+            if($soap&&$bodyDepth!==null&&$name==='Fault'&&in_array($namespace,['http://schemas.xmlsoap.org/soap/envelope/','http://www.w3.org/2003/05/soap-envelope'],true)){
+                $fault=$reader->readOuterXml();$message='FAA returned a SOAP Fault.';
+                $doc=new DOMDocument();
+                if(is_string($fault)&&strlen($fault)<65536&&$doc->loadXML($fault,LIBXML_NONET)){
+                    $xp=new DOMXPath($doc);$reason=trim((string)$xp->evaluate('string((//*[local-name()="faultstring"]|//*[local-name()="Reason"]/*[local-name()="Text"])[1])'));
+                    if($reason!=='')$message.=' '.nmsSafeError($reason);
+                }
+                throw new RuntimeException($message);
+            }
+            $inData=!$soap||($bodyDepth!==null&&$depth>$bodyDepth);
+            if($name==='FeatureCollection'&&$inData){
+                if($collections)throw new RuntimeException('Nested FAA FeatureCollections are ambiguous.');
+                $declared=$reader->getAttribute('numberReturned')??$reader->getAttribute('numberOfFeatures');
+                $matched=$reader->getAttribute('numberMatched');
+                if($declared!==null&&!ctype_digit($declared))throw new RuntimeException('Invalid FAA FeatureCollection count.');
+                if($matched!==null&&ctype_digit($matched)&&$declared!==null&&(int)$matched!==(int)$declared)throw new RuntimeException('FAA snapshot declares a partial result.');
+                $stamp=$reader->getAttribute('timeStamp');
+                if($stamp!==null){
+                    if(!preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/D',$stamp)||nmsValidatedDate($stamp)===null)throw new RuntimeException('Invalid FAA snapshot timestamp.');
+                    $ts=strtotime($stamp);if($ts===false||$ts>time()+30)throw new RuntimeException('FAA snapshot timestamp is in the future.');
+                }else $ts=null;
+                if(!$empty)$collections[$depth]=['declared'=>$declared===null?null:(int)$declared,'stamp'=>$ts,'actual'=>0];
+                elseif($declared!==null&&(int)$declared!==0)throw new RuntimeException('Empty FAA FeatureCollection has a nonzero count.');
+            }
+            if($name==='AIXMBasicMessage'){
+                if(!$inData)throw new RuntimeException('AIXM NOTAM was found outside the SOAP Body.');
+                $xml=$reader->readOuterXml();
+                if(!is_string($xml)||$xml===''||strlen($xml)>16777216)throw new RuntimeException('Invalid or oversized AIXM message in snapshot.');
+                $line=json_encode(['xml'=>$xml,'namespaces'=>$scope],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES)."\n";
+                if(fwrite($out,$line)!==strlen($line))throw new RuntimeException('Snapshot record spool write failed.');
+                $count++;
+                foreach($collections as &$col)$col['actual']++;
+                unset($col);
+                // readOuterXml does not consume the element; the reader still validates all descendants.
+            }
+            if(time()-$lastBeat>=30){
+                nmsCronWriteState($environment,['ok'=>null,'mode'=>'initial-load','phase'=>'validating-snapshot','running'=>true,'complete'=>false,'scanned'=>$count,'processed'=>0]);
+                $lastBeat=time();
+            }
+        }
+        $errors=libxml_get_errors();
+        foreach($errors as $err)if($err->level>=LIBXML_ERR_ERROR)throw new RuntimeException('FAA snapshot XML is incomplete or malformed near line '.$err->line.'.');
+        if(!$rootClosed||($soap&&(!$bodySeen||!$bodyClosed))||$collections||$count<1)throw new RuntimeException('No complete AIXM NOTAM payload was found. XML structure: '.implode(' > ',$shape));
+        if(!fflush($out))throw new RuntimeException('Snapshot record spool flush failed.');
+        fclose($out);$out=null;
+        if(!@rename($tmp,$recordsPath))throw new RuntimeException('Snapshot record spool could not be committed.');
+        @chmod($recordsPath,0600);
+        $declared=$allDeclared&&$covered===$count?$declaredTotal:null;
+        $stamp=$allStamped&&$covered===$count&&$stamps?min($stamps):null;
+        return ['recordsPath'=>$recordsPath,'expected'=>$count,'declaredExpected'=>$declared,'snapshotAt'=>$stamp===null?null:gmdate('Y-m-d\TH:i:s\Z',$stamp),'catchupSince'=>$stamp===null?null:gmdate('Y-m-d\TH:i:s\Z',$stamp-120),'format'=>$soap?'SOAP/AIXM':'AIXM','recordsBytes'=>filesize($recordsPath)];
+    }finally{
+        $reader->close();if(is_resource($out))fclose($out);if(is_file($tmp))@unlink($tmp);
+        libxml_clear_errors();libxml_use_internal_errors($previous);
     }
-    $doc=new DOMDocument();$previous=libxml_use_internal_errors(true);
-    try{$ok=$doc->loadXML($m[0].'</'.$m[1].'>',LIBXML_NONET);if(!$ok||!$doc->documentElement)throw new RuntimeException('Snapshot header is invalid.');$root=$doc->documentElement;$stamp=$root->getAttribute('timeStamp');$count=$root->getAttribute('numberReturned');
-        if($count==='')$count=$root->getAttribute('numberOfFeatures');
-        $matched=$root->getAttribute('numberMatched');
-        if(ctype_digit($matched)&&ctype_digit($count)&&(int)$matched!==(int)$count)throw new RuntimeException('Snapshot reports a partial feature count.');
-        $namespaces=[];$xp=new DOMXPath($doc);
-        foreach($xp->query('namespace::*',$root)?:[] as $ns){
-            $key=(string)$ns->nodeName;
-            if($key==='xmlns'||preg_match('/^xmlns:[A-Za-z_][A-Za-z0-9_.-]*$/D',$key))$namespaces[$key]=(string)$ns->nodeValue;
-        }}
-    finally{libxml_clear_errors();libxml_use_internal_errors($previous);}
-    if(!preg_match('/^\d+$/D',$count)||(int)$count<1||!preg_match('/<\/'.preg_quote($m[1],'/').'>\s*$/D',$tail))throw new RuntimeException('Snapshot count/footer missing; completion cannot be verified.');
-    if(!preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/D',$stamp))throw new RuntimeException('Snapshot timeStamp missing; delta handoff cannot be verified.');
-    $date=new DateTimeImmutable($stamp);if(DateTimeImmutable::getLastErrors()!==false)throw new RuntimeException('Invalid snapshot timeStamp.');
-    $date=$date->setTimezone(new DateTimeZone('UTC'));
-    if($date->getTimestamp()>time()+30)throw new RuntimeException('Snapshot timeStamp is in the future.');
-    return ['expected'=>(int)$count,'snapshotAt'=>$date->format('Y-m-d\TH:i:s\Z'),'catchupSince'=>$date->modify('-60 seconds')->format('Y-m-d\TH:i:s\Z'),'namespaces'=>$namespaces];
 }
 
-function nmsFullOwnedFile(string $path,string $environment): bool {
-    return dirname($path)===nmsCacheDir()&&!is_link($path)&&preg_match('/^initial_'.preg_quote($environment,'/').'_[0-9]+_[0-9]+\.bin(?:\.xml)?$/D',basename($path))===1;
+function nmsFullOwnedFile(string $path,string $environment):bool{
+    return dirname($path)===nmsCacheDir()&&!is_link($path)&&preg_match('/^initial_'.preg_quote($environment,'/').'_[0-9]+_[0-9]+\.bin(?:\.xml(?:\.records(?:\.tmp)?|\.checklist(?:\.tmp)?)?)?$/D',basename($path))===1;
 }
-function nmsFullPrepareState(string $environment): array {
-    $existing=nmsFullReadProgress($environment);
-    if($existing!==null){
-        if(($existing['formatVersion']??null)!==2||!nmsFullOwnedFile((string)$existing['xmlPath'],$environment)){
-            nmsFullCleanupState($environment,$existing);
-        }else{
-            try{
-                $info=nmsFullSnapshotInfo((string)$existing['xmlPath']);
-                if($info['snapshotAt']!==($existing['snapshotAt']??null)||$info['expected']!==(int)($existing['expected']??0))throw new RuntimeException('Saved snapshot no longer matches its checkpoint.');
-                return array_replace($existing,$info);
-            }catch(Throwable $e){nmsFullCleanupState($environment,$existing);throw $e;}
+function nmsFullCleanupState(string $environment,array $state):void{
+    @unlink(nmsFullProgressPath($environment));
+    $xml=(string)($state['xmlPath']??'');
+    foreach([$xml,(string)($state['downloadPath']??''),$xml.'.records',$xml.'.records.tmp',$xml.'.checklist',$xml.'.checklist.tmp']as $path)
+        if(nmsFullOwnedFile($path,$environment)&&is_file($path))@unlink($path);
+}
+function nmsFullPrepareState(string $environment):array{
+    $state=nmsFullReadProgress($environment);
+    if($state!==null){
+        if(!nmsFullOwnedFile((string)$state['xmlPath'],$environment))throw new RuntimeException('Unsafe saved FAA snapshot path.');
+        if(($state['phase']??'')==='invalid'){
+            $retry=nmsPullLimits($environment)['lastBulkAt']+86400;
+            if($retry>time())throw new NmsPullWait($retry,'bulk');
+            nmsFullCleanupState($environment,$state);$state=null;
+        }elseif(($state['formatVersion']??null)!==3){
+            // Reparse any already-downloaded legacy snapshot instead of making another bulk request.
+            $state=['formatVersion'=>3,'environment'=>$environment,'xmlPath'=>$state['xmlPath'],'downloadPath'=>$state['downloadPath']??null,'phase'=>'downloaded','startedAt'=>gmdate('Y-m-d\TH:i:s\Z'),'processed'=>0,'byteOffset'=>0,'skipped'=>0];
+            nmsFullWriteProgress($environment,$state);
         }
     }
-    $base=nmsCacheDir().DIRECTORY_SEPARATOR.'initial_'.$environment.'_'.getmypid().'_'.time();
-    $downloadPath=$base.'.bin';$xmlPath=$downloadPath.'.xml';
-    try{
-        $meta=nmsGet('/notams/il',['allowRedirect'=>'false'],null);
-        if(!($meta['ok']??false))throw new RuntimeException((string)($meta['error']??'FAA NMS initial load request failed.'));
-        $metaData=is_array($meta['data']??null)?$meta['data']:[];
-        $contentUrl=$metaData['data']['url']??null;
-        if(is_string($contentUrl)&&trim($contentUrl)!==''){
+    if($state===null){
+        nmsReservePull($environment,true);
+        $base=nmsCacheDir().DIRECTORY_SEPARATOR.'initial_'.$environment.'_'.getmypid().'_'.time();
+        $downloadPath=$base.'.bin';$xmlPath=$downloadPath.'.xml';
+        try{
+            $meta=nmsGet('/notams/il',['allowRedirect'=>'false'],null,false);
+            if(!($meta['ok']??false))throw new RuntimeException((string)($meta['error']??'FAA Initial Load request failed.'));
+            $requestId=$meta['requestId']??null;$GLOBALS['nmsRequestId']=$requestId;
+            if(!nmsResponseSuccess($meta['data']??null))throw new RuntimeException(nmsResponseError($meta['data']??null,'FAA Initial Load metadata was not successful',$requestId));
+            $contentUrl=$meta['data']['data']['url']??null;
+            if(!is_string($contentUrl)||trim($contentUrl)==='')throw new RuntimeException('FAA Initial Load response did not contain data.url.');
             $download=nmsDownloadToFile(nmsFullContentApiPath($contentUrl),$downloadPath);
-            if(!($download['ok']??false))throw new RuntimeException((string)($download['error']??'FAA snapshot download failed.'));
-        }else{
-            $payload=$meta['body']??null;
-            if(!is_string($payload)||$payload==='')throw new RuntimeException('FAA initial load payload was empty.');
-            nmsFullWritePayload($payload,$downloadPath);
+            if(!($download['ok']??false))throw new RuntimeException(nmsSafeError((string)($download['error']??'FAA snapshot download failed.')));
+            $xmlPath=nmsFullMaterializeXml($downloadPath);
+            $state=['formatVersion'=>3,'environment'=>$environment,'xmlPath'=>$xmlPath,'downloadPath'=>$downloadPath,'phase'=>'downloaded','startedAt'=>gmdate('Y-m-d\TH:i:s\Z'),'requestId'=>$requestId,'byteOffset'=>0,'processed'=>0,'skipped'=>0];
+            nmsFullWriteProgress($environment,$state);
+        }catch(Throwable $e){
+            foreach([$downloadPath,$xmlPath]as $path)if(nmsFullOwnedFile($path,$environment)&&is_file($path))@unlink($path);
+            throw $e;
         }
-        $xmlPath=nmsFullMaterializeXml($downloadPath);
-        $state=['formatVersion'=>2,'environment'=>$environment,'xmlPath'=>$xmlPath,'downloadPath'=>$downloadPath,'byteOffset'=>0,'processed'=>0,'skipped'=>0,'phase'=>'import','startedAt'=>gmdate('Y-m-d\TH:i:s\Z'),'updatedAt'=>gmdate('Y-m-d\TH:i:s\Z'),'source'=>'faa-initial-load'];
-        $state=array_merge($state,nmsFullSnapshotInfo($xmlPath));
-        nmsFullWriteProgress($environment,$state);return $state;
-    }catch(Throwable $e){
-        foreach([$downloadPath,$xmlPath]as$path)if(nmsFullOwnedFile($path,$environment)&&is_file($path))@unlink($path);
-        throw $e;
     }
+    if(($state['phase']??'')==='downloaded'){
+        try{
+            $info=nmsFullSnapshotInfo((string)$state['xmlPath'],$environment);
+            $state=array_replace($state,$info,['phase'=>'import','startedAt'=>gmdate('Y-m-d\TH:i:s\Z'),'byteOffset'=>0,'processed'=>0,'skipped'=>0]);
+            nmsFullWriteProgress($environment,$state);
+        }catch(Throwable $e){
+            $state['phase']='invalid';$state['error']=nmsSafeError($e->getMessage());nmsFullWriteProgress($environment,$state);
+            throw $e;
+        }
+    }
+    $records=(string)($state['recordsPath']??'');
+    if(!nmsFullOwnedFile($records,$environment)||!is_file($records)||(int)filesize($records)!==(int)($state['recordsBytes']??-1))throw new RuntimeException('Saved FAA snapshot record spool is missing or incomplete.');
+    return $state;
 }
-function nmsFullNextMessage($fh,int$offset):?array{if(fseek($fh,$offset)!==0)throw new RuntimeException('Initial load cursor could not seek to the saved position.');$buffer='';$baseOffset=$offset;$closeTag=null;$found=false;while(!feof($fh)){$chunk=fread($fh,262144);if($chunk===false)throw new RuntimeException('Initial load snapshot read failed.');if($chunk==='')break;$buffer.=$chunk;if(!$found){if(preg_match('/<(?:(?<p>[A-Za-z_][A-Za-z0-9_.-]*):)?AIXMBasicMessage\b/',$buffer,$m,PREG_OFFSET_CAPTURE)){$start=(int)$m[0][1];$prefix=isset($m['p'][0])&&is_string($m['p'][0])?$m['p'][0]:'';$baseOffset+=$start;$buffer=substr($buffer,$start);$closeTag='</'.($prefix!==''?$prefix.':':'').'AIXMBasicMessage>';$found=true;}elseif(strlen($buffer)>512){$drop=strlen($buffer)-512;$baseOffset+=$drop;$buffer=substr($buffer,-512);continue;}}if($found&&$closeTag!==null){$endPos=strpos($buffer,$closeTag);if($endPos!==false){$end=$endPos+strlen($closeTag);return['xml'=>substr($buffer,0,$end),'nextOffset'=>$baseOffset+$end];}}if(strlen($buffer)>16777216)throw new RuntimeException('One initial load record exceeded the safe parser buffer.');}if($found)throw new RuntimeException('Truncated initial load record.');return null;}
-function nmsFullCleanupState(string$environment,array$state):void{@unlink(nmsFullProgressPath($environment));foreach(['xmlPath','downloadPath']as$key){$path=(string)($state[$key]??'');if(nmsFullOwnedFile($path,$environment)&&is_file($path))@unlink($path);}}
-function nmsRunFullLoadSlice(int $limit=250,int $maxSeconds=7): array {
-    $cfg=nmsPrivateConfig();$environment=$cfg['env'];$pdo=nmsDb();$sync=nmsSyncState($pdo,$environment);$active=nmsFullReadProgress($environment);$fh=null;
-    if($active===null&&!empty($sync['last_full_load'])){
-        $last=strtotime((string)$sync['last_full_load'].' UTC');
-        if($last!==false&&(time()-$last)<86400)return ['ok'=>false,'complete'=>false,'rateLimitedLocally'=>true,'environment'=>$environment,'error'=>'Full load was already completed within the last 24 hours.','lastFullLoad'=>$sync['last_full_load']];
-    }
+function nmsFullNextMessage($fh,int $offset):?array{
+    if(fseek($fh,$offset)!==0)throw new RuntimeException('Initial load cursor could not seek to its saved position.');
+    $line=fgets($fh,33554433);
+    if($line===false){if(feof($fh))return null;throw new RuntimeException('Snapshot record read failed.');}
+    if(!str_ends_with($line,"\n"))throw new RuntimeException('Snapshot record spool contains a truncated message.');
+    $record=json_decode($line,true,512,JSON_THROW_ON_ERROR);
+    if(!is_array($record)||!is_string($record['xml']??null)||!is_array($record['namespaces']??null))throw new RuntimeException('Snapshot record spool is invalid.');
+    $next=ftell($fh);if($next===false)throw new RuntimeException('Snapshot record offset is unavailable.');
+    return $record+['nextOffset'=>$next];
+}
+function nmsFullFetchChecklist(string $environment,array $state):array{
+    nmsReservePull($environment);
+    $at=gmdate('Y-m-d\TH:i:s\Z');$result=nmsGet('/notams/checklist',[],null,false);
+    $GLOBALS['nmsRequestId']=$result['requestId']??null;
+    if(!($result['ok']??false))throw new RuntimeException((string)($result['error']??'FAA checklist request failed.'));
+    $api=$result['data']??null;
+    if(!nmsResponseSuccess($api)||!is_array($api['data']['checklist']??null)||!array_is_list($api['data']['checklist'])||!empty($api['data']['hasMore'])||!empty($api['data']['nextPage'])||!empty($api['data']['truncated']))throw new RuntimeException(nmsResponseError($api,'FAA checklist response is incomplete or invalid',$result['requestId']??null));
+    $items=$api['data']['checklist'];
+    if(!$items)throw new RuntimeException('FAA returned an empty active checklist; baseline completeness cannot be verified.');
+    $path=(string)$state['xmlPath'].'.checklist';$tmp=$path.'.tmp';
+    if(is_link($path)||is_link($tmp))throw new RuntimeException('Unsafe checklist spool path.');
+    $out=@fopen($tmp,'wb');if(!$out)throw new RuntimeException('FAA checklist spool could not be opened.');
+    $seen=[];$count=0;
+    try{
+        foreach($items as $item){
+            $id=$item['id']??null;$last=$item['lastUpdated']??null;
+            if(!is_string($id)||trim($id)!==$id||$id===''||strlen($id)>100||isset($seen[$id])||!is_string($last)||!preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/D',$last)||($last=nmsValidatedDate($last))===null)throw new RuntimeException('FAA checklist contains an invalid or duplicate NOTAM identity/update time.');
+            $seen[$id]=true;$count++;$line=json_encode([$id,$last],JSON_THROW_ON_ERROR)."\n";
+            if(fwrite($out,$line)!==strlen($line))throw new RuntimeException('FAA checklist spool write failed.');
+        }
+        foreach(['totalCount','totalRecords','numberReturned']as$key)if(isset($api['data'][$key])&&(!is_numeric($api['data'][$key])||(int)$api['data'][$key]!==$count))throw new RuntimeException('FAA checklist count mismatch.');
+        if(!fflush($out))throw new RuntimeException('FAA checklist flush failed.');
+        fclose($out);$out=null;
+        if(!@rename($tmp,$path))throw new RuntimeException('FAA checklist spool could not be committed.');
+        @chmod($path,0600);
+        $state['checklistAt']=$at;$state['checklistCount']=$count;$state['checklistPath']=$path;$state['phase']='catchup';
+        nmsFullWriteProgress($environment,$state);return $state;
+    }finally{if(is_resource($out))fclose($out);if(is_file($tmp))@unlink($tmp);}
+}
+function nmsFullVerifyChecklist(PDO $pdo,string $environment,array $state):array{
+    $path=(string)($state['checklistPath']??'');
+    if(!nmsFullOwnedFile($path,$environment)||!is_file($path))throw new RuntimeException('FAA checklist verification file is missing.');
+    $fh=@fopen($path,'rb');if(!$fh)throw new RuntimeException('FAA checklist could not be read.');
+    $total=0;$missing=0;$older=0;$examples=[];$allIds=[];
+    try{
+        while(!feof($fh)){
+            $batch=[];
+            for($i=0;$i<500;$i++){
+                $line=fgets($fh,4096);if($line===false)break;
+                if(!str_ends_with($line,"\n"))throw new RuntimeException('FAA checklist spool is truncated.');
+                $pair=json_decode($line,true,512,JSON_THROW_ON_ERROR);
+                if(!is_array($pair)||count($pair)!==2||!is_string($pair[0])||!is_string($pair[1]))throw new RuntimeException('FAA checklist spool contains invalid data.');
+                $batch[$pair[0]]=$pair[1];$allIds[$pair[0]]=true;$total++;
+            }
+            if(!$batch)break;
+            $ids=array_map('strval',array_keys($batch));
+            $stmt=$pdo->prepare("SELECT nms_id,last_updated FROM notams WHERE source='FAA_NMS' AND environment=? AND nms_id IN (".implode(',',array_fill(0,count($ids),'?')).')');
+            $stmt->execute([$environment,...$ids]);$found=[];
+            foreach($stmt->fetchAll(PDO::FETCH_ASSOC)as$row)$found[(string)$row['nms_id']]=$row['last_updated'];
+            foreach($batch as$id=>$last){
+                if(!array_key_exists($id,$found)){$missing++;if(count($examples)<5)$examples[]=(string)$id;}
+                elseif(!is_string($found[$id])||strcmp($found[$id],$last)<0){$older++;if(count($examples)<5)$examples[]=(string)$id;}
+            }
+        }
+    }finally{fclose($fh);}
+    if($total!==(int)($state['checklistCount']??-1))throw new RuntimeException('FAA checklist verification count changed.');
+    $checkTime=nmsValidatedDate((string)($state['checklistAt']??''));
+    if($checkTime===null)throw new RuntimeException('FAA checklist time is invalid.');
+    $unconfirmed=0;$cursor='';$referenceIndex=null;
+    do{
+        $stmt=$pdo->prepare("SELECT nms_id FROM notams WHERE source='FAA_NMS' AND environment=? AND nms_id>? AND (notam_type IS NULL OR notam_type<>'C') AND (effective_end_raw='PERM' OR effective_end IS NULL OR effective_end>=UTC_TIMESTAMP()) AND (last_updated IS NULL OR last_updated<=?) ORDER BY nms_id LIMIT 1000");
+        $stmt->execute([$environment,$cursor,$checkTime]);$ids=$stmt->fetchAll(PDO::FETCH_COLUMN);
+        foreach($ids as $id){
+            $cursor=(string)$id;
+            if(isset($allIds[$cursor]))continue;
+            if($referenceIndex===null)$referenceIndex=referenceBundle($pdo,new DateTimeImmutable('now',new DateTimeZone('UTC')));
+            if(isset($referenceIndex['replacement'][$cursor])||isset($referenceIndex['cancellation'][$cursor]))continue;
+            $unconfirmed++;
+            if(count($examples)<5)$examples[]=$cursor;
+        }
+    }while(count($ids)===1000);
+    return ['checked'=>$total,'missing'=>$missing,'older'=>$older,'unconfirmedLocal'=>$unconfirmed,'examples'=>$examples];
+}
+
+function nmsRunFullLoadSlice(int $limit=500,int $maxSeconds=10):array{
+    $environment=nmsPrivateConfig()['env'];$pdo=nmsDb();$sync=nmsSyncState($pdo,$environment);$fh=null;$state=null;
     $limit=max(25,min(500,$limit));$maxSeconds=max(2,min(10,$maxSeconds));$started=microtime(true);
     try{
         $state=nmsFullPrepareState($environment);
-        $since=new DateTimeImmutable((string)$state['catchupSince']);
-        if(time()-$since->getTimestamp()>23*3600){nmsFullCleanupState($environment,$state);throw new RuntimeException('Expired snapshot retired; next cron will obtain a fresh snapshot. Cursor was not changed.');}
-        if(($state['phase']??'import')!=='catchup'){
-            $fh=@fopen((string)$state['xmlPath'],'rb');if(!$fh)throw new RuntimeException('Initial load snapshot could not be opened.');
-            $offset=(int)($state['byteOffset']??0);$sliceProcessed=0;$eof=false;$sliceArchiveFailed=false;$pdo->beginTransaction();
-            while($sliceProcessed<$limit&&(microtime(true)-$started)<$maxSeconds){
+        if(($state['phase']??'')==='verification-failed'){
+            $retry=nmsPullLimits($environment)['lastBulkAt']+86400;
+            if($retry>time())throw new NmsPullWait($retry,'bulk');
+            nmsFullCleanupState($environment,$state);
+            $state=nmsFullPrepareState($environment);
+        }
+        if(($state['phase']??'')==='import'){
+            $fh=@fopen((string)$state['recordsPath'],'rb');if(!$fh)throw new RuntimeException('Initial Load record spool could not be opened.');
+            $offset=(int)$state['byteOffset'];$slice=0;$eof=false;$archiveFailed=false;$pdo->beginTransaction();
+            while($slice<$limit&&(microtime(true)-$started)<$maxSeconds){
                 $next=nmsFullNextMessage($fh,$offset);if($next===null){$eof=true;break;}
-                $record=nmsFullNormalizeMessage((string)$next['xml'],$environment,(array)($state['namespaces']??[]));if($record===null)throw new RuntimeException('Invalid NOTAM in initial load snapshot.');
-                if(is_string($record['raw_json']??null)&&!ycArchiveRawNmsJson((string)$record['raw_json']))$sliceArchiveFailed=true;
-                nmsFullUpsert($pdo,$record);$offset=(int)$next['nextOffset'];$sliceProcessed++;
+                $record=nmsFullNormalizeMessage($next['xml'],$environment,$next['namespaces']);
+                if($record===null)throw new RuntimeException('AIXM NOTAM could not be normalized at snapshot record '.((int)$state['processed']+$slice+1).'.');
+                if(is_string($record['raw_json']??null)&&!ycArchiveRawNmsJson($record['raw_json']))$archiveFailed=true;
+                nmsFullUpsert($pdo,$record);$offset=$next['nextOffset'];$slice++;
             }
             $pdo->commit();fclose($fh);$fh=null;
-            if($sliceArchiveFailed)nmsCronLog('WARNING raw NMS archive write failure during Initial Load slice.');
-            $state['byteOffset']=$offset;$state['processed']=(int)($state['processed']??0)+$sliceProcessed;$state['updatedAt']=gmdate('Y-m-d\TH:i:s\Z');
+            if($archiveFailed)nmsCronLog('WARNING raw NMS archive write failure during Initial Load slice.');
+            $state['byteOffset']=$offset;$state['processed']=(int)$state['processed']+$slice;$state['updatedAt']=gmdate('Y-m-d\TH:i:s\Z');
             $expected=(int)$state['expected'];
-            if(!$eof){nmsFullWriteProgress($environment,$state);return ['ok'=>true,'complete'=>false,'environment'=>$environment,'phase'=>'import','processed'=>$state['processed'],'skipped'=>(int)($state['skipped']??0),'sliceProcessed'=>$sliceProcessed,'expected'=>$expected,'progressPercent'=>min(99.9,round($state['processed']/$expected*100,1))];}
-            if($expected<1||(int)$state['processed']!==$expected||(int)($state['skipped']??0)!==0){nmsFullCleanupState($environment,$state);throw new RuntimeException('Initial load count mismatch; completion was not recorded.');}
-            $startStamp=strtotime((string)($state['startedAt']??''));
-            if($startStamp===false)throw new RuntimeException('Initial load checkpoint has no valid start time.');
-            $startedUtc=gmdate('Y-m-d H:i:s',$startStamp);
+            nmsFullWriteProgress($environment,$state);
+            if(!$eof)return ['ok'=>true,'complete'=>false,'environment'=>$environment,'phase'=>'import','processed'=>$state['processed'],'skipped'=>0,'expected'=>$expected,'progressPercent'=>min(99.9,round($state['processed']/$expected*100,1)),'format'=>$state['format'],'declaredExpected'=>$state['declaredExpected']];
+            if($expected<1||$state['processed']!==$expected){$state['phase']='verification-failed';nmsFullWriteProgress($environment,$state);throw new RuntimeException('Initial Load record count mismatch; baseline was not marked complete.');}
+            $startedUtc=nmsValidatedDate((string)$state['startedAt']);
+            if($startedUtc===null)throw new RuntimeException('Initial Load checkpoint start time is invalid.');
             $verify=$pdo->prepare("SELECT COUNT(*) FROM notams WHERE source='FAA_NMS' AND environment=:environment AND updated_at>=:started");
             $verify->execute(['environment'=>$environment,'started'=>$startedUtc]);
-            if((int)$verify->fetchColumn()!==$expected){nmsFullWriteProgress($environment,$state);throw new RuntimeException('Unique stored NOTAM count does not match snapshot; baseline was not marked complete.');}
-            if(empty($sync['last_full_load'])){
-                $verify=$pdo->prepare("SELECT COUNT(*) FROM notams WHERE source='FAA_NMS' AND environment=:environment");
-                $verify->execute(['environment'=>$environment]);
-                if((int)$verify->fetchColumn()!==$expected){nmsFullWriteProgress($environment,$state);throw new RuntimeException('Previous partial records differ from the snapshot; reconciliation required before baseline completion.');}
-            }else{
-                $verify=$pdo->prepare("SELECT COUNT(*) FROM notams WHERE source='FAA_NMS' AND environment=:environment AND updated_at<:started AND status<>'cancelled' AND (notam_type IS NULL OR notam_type<>'C') AND (effective_end_raw='PERM' OR effective_end IS NULL OR effective_end>=:snapshot)");
-                $verify->execute(['environment'=>$environment,'started'=>$startedUtc,'snapshot'=>gmdate('Y-m-d H:i:s',strtotime((string)$state['snapshotAt']))]);
-                $unverified=(int)$verify->fetchColumn();
-                if($unverified>0){nmsFullWriteProgress($environment,$state);throw new RuntimeException('Recovery needs reconciliation: '.$unverified.' potentially relevant old records are absent from the new snapshot. No old records were automatically deleted.');}
-            }
-            $state['phase']='catchup';nmsFullWriteProgress($environment,$state);
+            if((int)$verify->fetchColumn()!==$expected){$state['phase']='verification-failed';nmsFullWriteProgress($environment,$state);throw new RuntimeException('Unique stored NOTAM count does not match the parsed snapshot.');}
+            $verify=$pdo->prepare("SELECT COUNT(*) FROM notams WHERE source='FAA_NMS' AND environment=:environment AND updated_at<:started AND status<>'cancelled' AND (notam_type IS NULL OR notam_type<>'C') AND (effective_end_raw='PERM' OR effective_end IS NULL OR effective_end>=UTC_TIMESTAMP())");
+            $verify->execute(['environment'=>$environment,'started'=>$startedUtc]);$older=(int)$verify->fetchColumn();
+            $since=isset($state['catchupSince'])?strtotime((string)$state['catchupSince']):false;
+            $state['requiresChecklist']=$state['declaredExpected']===null||$since===false||time()-$since>23*3600||$older>0;
+            $state['phase']=$state['requiresChecklist']?'checklist':'catchup';
+            nmsFullWriteProgress($environment,$state);
         }
-        $catchup=nmsRunDeltaSync(600,(string)$state['catchupSince'],true);
-        if(!($catchup['ok']??false))return ['ok'=>false,'complete'=>false,'environment'=>$environment,'phase'=>'catchup','processed'=>(int)$state['processed'],'expected'=>$state['expected'],'error'=>$catchup['error']??'Full load catch-up failed.','catchup'=>$catchup];
-        $completed=(string)$catchup['baselineCompletedAt'];
-        nmsFullCleanupState($environment,$state);
-        return ['ok'=>true,'complete'=>true,'environment'=>$environment,'processed'=>(int)$state['processed'],'skipped'=>0,'expected'=>$state['expected'],'progressPercent'=>100,'snapshotAt'=>$state['snapshotAt'],'completedAt'=>$completed.'Z','geometryDiagnostics'=>$catchup['geometryDiagnostics']??null,'referenceResolution'=>$catchup['referenceResolution']??null,'catchup'=>$catchup];
+        if(($state['phase']??'')==='checklist')$state=nmsFullFetchChecklist($environment,$state);
+        if(($state['phase']??'')==='catchup'){
+            $useChecklist=!empty($state['requiresChecklist']);
+            $since=isset($state['catchupSince'])?strtotime((string)$state['catchupSince']):false;
+            if($since===false||time()-$since>23*3600){
+                if(!$useChecklist){$state['requiresChecklist']=true;$state['phase']='checklist';nmsFullWriteProgress($environment,$state);return ['ok'=>true,'complete'=>false,'phase'=>'checklist','processed'=>$state['processed'],'expected'=>$state['expected'],'pausedForNextCron'=>true];}
+                $since=time()-23*3600+60;
+            }
+            if($useChecklist){
+                $checkAt=strtotime((string)($state['checklistAt']??''));
+                if($checkAt===false||$checkAt<$since){$state['phase']='checklist';nmsFullWriteProgress($environment,$state);return ['ok'=>true,'complete'=>false,'phase'=>'checklist','processed'=>$state['processed'],'expected'=>$state['expected'],'pausedForNextCron'=>true];}
+            }
+            $catchup=nmsRunDeltaSync(600,gmdate('Y-m-d\TH:i:s\Z',$since),!$useChecklist);
+            if(!($catchup['ok']??false)){
+                return $catchup+['complete'=>false,'phase'=>'catchup','expected'=>$state['expected'],'snapshotProcessed'=>$state['processed'],'processed'=>$state['processed'],'format'=>$state['format']];
+            }
+            if(!$useChecklist){
+                $completed=(string)$catchup['baselineCompletedAt'];nmsFullCleanupState($environment,$state);
+                return ['ok'=>true,'complete'=>true,'environment'=>$environment,'phase'=>'complete','processed'=>$state['processed'],'expected'=>$state['expected'],'skipped'=>0,'progressPercent'=>100,'format'=>$state['format'],'declaredExpected'=>$state['declaredExpected'],'snapshotAt'=>$state['snapshotAt'],'completedAt'=>$completed.'Z','received'=>$catchup['received'],'geometryDiagnostics'=>$catchup['geometryDiagnostics']??null,'referenceResolution'=>$catchup['referenceResolution']??null,'catchup'=>$catchup];
+            }
+            $state['phase']='verify';$state['catchupThrough']=$catchup['syncThrough'];$state['catchupReceived']=$catchup['received'];$state['catchupProcessed']=$catchup['processed'];nmsFullWriteProgress($environment,$state);
+        }
+        if(($state['phase']??'')==='verify'){
+            $verification=nmsFullVerifyChecklist($pdo,$environment,$state);
+            if($verification['missing']>0||$verification['older']>0||$verification['unconfirmedLocal']>0){
+                $message='FAA checklist verification failed: '.$verification['missing'].' missing, '.$verification['older'].' older, '.$verification['unconfirmedLocal'].' local records absent from the FAA checklist without a verified subsequent change. Baseline remains unverified.';
+                if($verification['examples'])$message.=' Example NMS IDs: '.implode(', ',$verification['examples']);
+                $state['phase']='verification-failed';$state['error']=$message;$state['verification']=$verification;nmsFullWriteProgress($environment,$state);throw new RuntimeException($message);
+            }
+            $through=nmsValidatedDate((string)$state['catchupThrough']);
+            if($through===null||strtotime($through.' UTC')<strtotime((string)$state['checklistAt']))throw new RuntimeException('Delta cursor has not covered the FAA checklist time.');
+            $completed=gmdate('Y-m-d H:i:s');
+            $q=$pdo->prepare("UPDATE notam_sync_state SET last_full_load=:completed,last_error=NULL WHERE source='FAA_NMS' AND environment=:environment AND last_successful_sync>=:through");
+            $q->execute(['completed'=>$completed,'environment'=>$environment,'through'=>$through]);
+            if($q->rowCount()!==1)throw new RuntimeException('Verified baseline completion could not be recorded.');
+            nmsFullCleanupState($environment,$state);
+            return ['ok'=>true,'complete'=>true,'environment'=>$environment,'phase'=>'complete','processed'=>$state['processed'],'expected'=>$state['expected'],'skipped'=>0,'progressPercent'=>100,'format'=>$state['format'],'declaredExpected'=>$state['declaredExpected'],'snapshotAt'=>$state['snapshotAt'],'completedAt'=>$completed.'Z','received'=>$state['catchupReceived'],'batchProcessed'=>$state['catchupProcessed'],'syncThrough'=>$state['catchupThrough'],'checklistVerification'=>$verification];
+        }
+        throw new RuntimeException('Unexpected Initial Load checkpoint phase.');
+    }catch(NmsPullWait $e){
+        $current=$state??nmsFullReadProgress($environment)??[];
+        return nmsWaitResult($e,$environment,['complete'=>false,'phase'=>$current['phase']??'waiting-for-bulk','processed'=>(int)($current['processed']??0),'expected'=>$current['expected']??null,'format'=>$current['format']??null]);
     }catch(Throwable $e){
         if($pdo->inTransaction())$pdo->rollBack();
-        try{nmsStoreSyncError($pdo,$environment,'Full load slice failed: '.$e->getMessage());}catch(Throwable){}
-        return ['ok'=>false,'complete'=>false,'environment'=>$environment,'error'=>'FAA NMS full load slice failed.','detail'=>$e->getMessage()];
+        $message='Initial Load: '.nmsSafeError($e->getMessage());
+        try{nmsStoreSyncError($pdo,$environment,$message);}catch(Throwable){}
+        $current=$state??nmsFullReadProgress($environment)??[];
+        return ['ok'=>false,'complete'=>false,'environment'=>$environment,'phase'=>$current['phase']??'initial-download','processed'=>(int)($current['processed']??0),'expected'=>$current['expected']??null,'error'=>$message,'detail'=>$message,'format'=>$current['format']??null];
     }finally{if(is_resource($fh))fclose($fh);}
 }
 
@@ -719,7 +1004,7 @@ function nmsPruneRecentIssues(array $issues): array {
 function nmsStateIssues(array $state): array {
     $issues=[];$now=gmdate('Y-m-d\TH:i:s\Z');
     $error=trim((string)($state['error']??''));
-    if(($state['ok']??null)===false&&$error!==''&&empty($state['rateLimitedLocally']))$issues[]=['type'=>'error','severity'=>'error','summary'=>$error,'details'=>['mode'=>$state['mode']??null]];
+    if(($state['ok']??null)===false&&$error!==''&&empty($state['rateLimitedLocally']))$issues[]=['type'=>'error','severity'=>'error','summary'=>$error,'details'=>['mode'=>$state['mode']??null,'phase'=>$state['phase']??null,'requestId'=>$state['requestId']??null]];
     $skipped=(int)($state['skipped']??0);
     if($skipped>0)$issues[]=['type'=>'skipped','severity'=>'warning','summary'=>$skipped.' NOTAM(s) skipped in the cron run.','details'=>['count'=>$skipped,'mode'=>$state['mode']??null]];
     $geometry=(int)($state['geometryWarnings']??0);
@@ -743,6 +1028,7 @@ function nmsCronWriteState(string $environment,array $state): void {
     if(isset($GLOBALS['nmsCacheCleanup']))$state['cacheCleanup']=$GLOBALS['nmsCacheCleanup'];
     $state['runId']=$GLOBALS['nmsCronRunId']??null;
     $state['updatedAt']=gmdate('Y-m-d\TH:i:s\Z');
+    if(!isset($state['requestId'])&&isset($GLOBALS['nmsRequestId']))$state['requestId']=$GLOBALS['nmsRequestId'];
     $state['recentIssues']=nmsMergeRecentIssues(is_array($old)?(array)($old['recentIssues']??[]):[],nmsStateIssues($state));
     ycRuntimeWriteJson($path,$state);
 }
@@ -757,9 +1043,98 @@ function nmsCronResultSummary(array$result):array{
     ];
 }
 
-function nmsCronFullLoad(string$environment,int$maxRuntimeSeconds=900):array{$started=microtime(true);$rounds=0;$last=null;while((microtime(true)-$started)<$maxRuntimeSeconds){$rounds++;$last=nmsRunFullLoadSlice(500,10);if(!($last['ok']??false))return['rounds'=>$rounds]+$last;nmsCronWriteState($environment,['ok'=>true,'mode'=>'initial-load','running'=>!($last['complete']??false),'complete'=>(bool)($last['complete']??false),'processed'=>(int)($last['processed']??0),'skipped'=>(int)($last['skipped']??0),'expected'=>$last['expected']??null,'progressPercent'=>$last['progressPercent']??null,'rounds'=>$rounds]);if($last['complete']??false)return['rounds'=>$rounds]+$last;usleep(100000);}return['ok'=>true,'complete'=>false,'pausedForNextCron'=>true,'environment'=>$environment,'rounds'=>$rounds,'processed'=>(int)($last['processed']??0),'skipped'=>(int)($last['skipped']??0),'expected'=>$last['expected']??null,'progressPercent'=>$last['progressPercent']??null];}
+function nmsCronFullLoad(string $environment,string $mode='initial-load',int $maxRuntimeSeconds=900):array{
+    $started=microtime(true);$rounds=0;$last=[];
+    while(microtime(true)-$started<$maxRuntimeSeconds){
+        $rounds++;$last=nmsRunFullLoadSlice(500,10);
+        if(!($last['ok']??false)||!empty($last['complete'])||!empty($last['pausedForNextCron']))return ['rounds'=>$rounds]+$last;
+        nmsCronWriteState($environment,[
+            'ok'=>null,'mode'=>$mode,'phase'=>$last['phase']??'import','running'=>true,'complete'=>false,
+            'processed'=>(int)($last['processed']??0),'skipped'=>(int)($last['skipped']??0),
+            'expected'=>$last['expected']??null,'declaredExpected'=>$last['declaredExpected']??null,
+            'progressPercent'=>$last['progressPercent']??null,'format'=>$last['format']??null,'rounds'=>$rounds
+        ]);
+        usleep(100000);
+    }
+    return ['ok'=>true,'complete'=>false,'pausedForNextCron'=>true,'environment'=>$environment,'rounds'=>$rounds,
+        'phase'=>$last['phase']??'import','processed'=>(int)($last['processed']??0),'skipped'=>(int)($last['skipped']??0),
+        'expected'=>$last['expected']??null,'progressPercent'=>$last['progressPercent']??null,'format'=>$last['format']??null];
+}
 
 $GLOBALS['nmsCronRunId']=gmdate('Ymd\THis\Z').'-'.getmypid();
-$cfg=nmsPrivateConfig();$environment=$cfg['env'];$lockPath=nmsCacheDir().DIRECTORY_SEPARATOR.'cron_'.$environment.'.lock';$lock=@fopen($lockPath,'c+');if(!$lock){nmsCronLog('ERROR: NMS cron lock could not be opened.');exit(1);}if(!flock($lock,LOCK_EX|LOCK_NB)){fclose($lock);exit(0);}try{$GLOBALS['nmsCacheCleanup']=nmsCleanupTransientCaches();if($environment!=='production'){$result=['ok'=>false,'mode'=>'blocked','environment'=>$environment,'error'=>'Automatic NMS cron is enabled only for production.'];nmsCronWriteState($environment,$result);nmsCronLog('ERROR: '.json_encode(nmsCronResultSummary($result),JSON_UNESCAPED_SLASHES));exit(2);}$pdo=nmsDb();$state=nmsSyncState($pdo,$environment);$countStmt=$pdo->prepare("SELECT COUNT(*) FROM notams WHERE source='FAA_NMS' AND environment=:environment");$countStmt->execute(['environment'=>$environment]);$notamCount=(int)$countStmt->fetchColumn();$checkpoint=nmsFullReadProgress($environment);if($notamCount===0&&is_array($checkpoint)&&(int)($checkpoint['processed']??0)>0)nmsFullCleanupState($environment,$checkpoint);if(nmsFullReadProgress($environment)!==null||$notamCount===0||empty($state['last_full_load'])){$existing=nmsFullReadProgress($environment);$resuming=is_array($existing);nmsCronWriteState($environment,['ok'=>true,'mode'=>$resuming?'initial-load':'initial-download','running'=>true,'complete'=>false,'processed'=>(int)($existing['processed']??0),'skipped'=>(int)($existing['skipped']??0),'expected'=>$existing['expected']??null,'progressPercent'=>null,'message'=>$resuming?'Existing FAA Initial Load snapshot is being resumed from saved progress.':'FAA Initial Load snapshot is being downloaded/prepared.']);nmsCronLog('Production baseline missing; Initial Load starting.');$result=nmsCronFullLoad($environment);nmsCronWriteState($environment,['ok'=>(bool)($result['ok']??false),'mode'=>'initial-load','running'=>false,'complete'=>(bool)($result['complete']??false),'phase'=>$result['phase']??null,'syncThrough'=>$result['catchup']['syncThrough']??null,'processed'=>(int)($result['processed']??0),'skipped'=>(int)($result['skipped']??0),'expected'=>$result['expected']??null,'progressPercent'=>$result['progressPercent']??null,'pausedForNextCron'=>(bool)($result['pausedForNextCron']??false),'geometryDiagnostics'=>$result['geometryDiagnostics']??null,'referenceResolution'=>$result['referenceResolution']??null,'rateLimitedLocally'=>(bool)($result['rateLimitedLocally']??false),'error'=>$result['detail']??$result['error']??null]);}else{nmsCronWriteState($environment,['ok'=>null,'mode'=>'delta','running'=>true]);nmsCronLog('Baseline present; Delta Sync starting.');$result=nmsRunDeltaSync();if(($result['needsFullLoad']??false)===true){nmsCronWriteState($environment,['ok'=>null,'mode'=>'recovery-full-load','running'=>true,'complete'=>false]);$result=nmsCronFullLoad($environment);$mode='recovery-full-load';}else$mode='delta';if(!is_array($result['geometryDiagnostics']??null)){try{$result['geometryDiagnostics']=nmsGeometryDiagnostics($pdo,$environment);}catch(Throwable$e){$result['geometryDiagnostics']=['unresolvedCount'=>0,'unresolved'=>[],'error'=>'Geometry diagnostics unavailable.'];}}nmsCronWriteState($environment,['ok'=>(bool)($result['ok']??false),'mode'=>$mode,'running'=>false,'complete'=>$result['complete']??null,'phase'=>$result['phase']??null,'expected'=>$result['expected']??null,'progressPercent'=>$result['progressPercent']??null,'pausedForNextCron'=>(bool)($result['pausedForNextCron']??false),'processed'=>(int)($result['processed']??0),'received'=>isset($result['received'])?(int)$result['received']:null,'skipped'=>(int)($result['skipped']??0),'olderReplayed'=>(int)($result['olderReplayed']??0),'geometryWarnings'=>(int)($result['geometryWarnings']??0),'geometryIssues'=>is_array($result['geometryIssues']??null)?$result['geometryIssues']:[],'geometryDiagnostics'=>is_array($result['geometryDiagnostics']??null)?$result['geometryDiagnostics']:['unresolvedCount'=>0,'unresolved'=>[]],'referenceResolution'=>$result['referenceResolution']??null,'syncThrough'=>$result['syncThrough']??$result['catchup']['syncThrough']??null,'retryAfterSeconds'=>$result['retryAfterSeconds']??null,'rateLimitedLocally'=>(bool)($result['rateLimitedLocally']??false),'rawArchiveFailures'=>(int)($result['rawArchiveFailures']??0),'error'=>$result['detail']??$result['error']??null]);}if(($result['ok']??false)===true&&(!array_key_exists('complete',$result)||$result['complete']===true)){
-    try{$syncInfo=listSyncInfo($pdo);if($syncInfo['ready'])listReferenceBundle($pdo,new DateTimeImmutable(gmdate('Y-m-d H:i:00'),new DateTimeZone('UTC')),$syncInfo);}catch(Throwable){}
-}nmsCronLog('Result: '.json_encode(nmsCronResultSummary($result),JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE));exit(($result['ok']??false)?0:1);}catch(Throwable$e){$result=['ok'=>false,'mode'=>'exception','environment'=>$environment,'error'=>$e->getMessage()];nmsCronWriteState($environment,$result);nmsCronLog('ERROR: '.json_encode(nmsCronResultSummary($result),JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE));exit(1);}finally{flock($lock,LOCK_UN);fclose($lock);}
+$cfg=nmsPrivateConfig();$environment=$cfg['env'];$lockPath=nmsCacheDir().DIRECTORY_SEPARATOR.'cron_'.$environment.'.lock';
+$lock=@fopen($lockPath,'c+');
+if(!$lock){try{nmsCronWriteState($environment,['ok'=>false,'mode'=>'exception','running'=>false,'error'=>'NMS cron lock could not be opened.']);}catch(Throwable){}nmsCronLog('ERROR: NMS cron lock could not be opened.');exit(1);}
+if(!flock($lock,LOCK_EX|LOCK_NB)){fclose($lock);exit(0);}
+$pdo=null;$mode='blocked';
+try{
+    $GLOBALS['nmsCacheCleanup']=nmsCleanupTransientCaches();
+    if($environment!=='production')throw new RuntimeException('Automatic NMS cron is enabled only for production.');
+    $pdo=nmsDb();$sync=nmsSyncState($pdo,$environment);
+    // Initialize before replacing the legacy cron heartbeat; preserve recent failed bulk attempts.
+    nmsInitPullGuard($pdo,$environment,$sync);
+    $check=$pdo->prepare("SELECT 1 FROM notams WHERE source='FAA_NMS' AND environment=:environment LIMIT 1");
+    $check->execute(['environment'=>$environment]);$hasRows=$check->fetchColumn()!==false;
+    $checkpoint=nmsFullReadProgress($environment);
+    if(!$hasRows&&is_array($checkpoint)&&(int)($checkpoint['processed']??0)>0&&!in_array($checkpoint['phase']??'',['invalid','verification-failed'],true)){
+        $checkpoint['phase']='downloaded';$checkpoint['processed']=0;$checkpoint['byteOffset']=0;$checkpoint['startedAt']=gmdate('Y-m-d\TH:i:s\Z');
+        nmsFullWriteProgress($environment,$checkpoint);
+    }
+    if($checkpoint!==null||!$hasRows||empty($sync['last_full_load'])){
+        $mode=empty($sync['last_full_load'])?'initial-load':'recovery-full-load';
+        nmsCronWriteState($environment,['ok'=>null,'mode'=>$mode,'phase'=>$checkpoint['phase']??'initial-download','running'=>true,'complete'=>false,
+            'processed'=>(int)($checkpoint['processed']??0),'expected'=>$checkpoint['expected']??null,'format'=>$checkpoint['format']??null,'skipped'=>0]);
+        $result=nmsCronFullLoad($environment,$mode);
+    }else{
+        $mode='delta';nmsCronWriteState($environment,['ok'=>null,'mode'=>$mode,'phase'=>'delta','running'=>true]);
+        $result=nmsRunDeltaSync();
+        if(!empty($result['needsFullLoad'])){
+            $mode='recovery-full-load';
+            nmsCronWriteState($environment,['ok'=>null,'mode'=>$mode,'phase'=>'initial-download','running'=>true,'complete'=>false]);
+            $result=nmsCronFullLoad($environment,$mode);
+        }
+    }
+    $waiting=!empty($result['rateLimitedLocally']);$ok=($result['ok']??false)===true;
+    $error=null;
+    if(!$ok&&!$waiting){
+        $error=nmsSafeError((string)($result['detail']??$result['error']??'NOTAM sync failed.'));
+        nmsStoreSyncError($pdo,$environment,$error);
+    }
+    $limits=nmsPullLimits($environment);$checkpoint=nmsFullReadProgress($environment);
+    $final=[
+        'ok'=>$waiting?null:$ok,'mode'=>$mode,'phase'=>$result['phase']??($mode==='delta'?'delta':($checkpoint['phase']??'initial-download')),
+        'running'=>false,'complete'=>$result['complete']??null,'processed'=>$result['processed']??null,'received'=>$result['received']??null,
+        'batchProcessed'=>$result['batchProcessed']??$result['catchup']['processed']??($mode==='delta'?($result['processed']??null):null),
+        'skipped'=>$result['skipped']??0,'expected'=>$result['expected']??$checkpoint['expected']??null,'declaredExpected'=>$result['declaredExpected']??$checkpoint['declaredExpected']??null,
+        'format'=>$result['format']??$checkpoint['format']??null,'progressPercent'=>$result['progressPercent']??null,
+        'pausedForNextCron'=>!empty($result['pausedForNextCron']),'rateLimitedLocally'=>$waiting,
+        'retryAt'=>$result['retryAt']??(isset($result['retryAfterSeconds'])?gmdate('Y-m-d\TH:i:s\Z',time()+max(1,(int)$result['retryAfterSeconds'])):null),
+        'retryAfterSeconds'=>$result['retryAfterSeconds']??null,'waitKind'=>$result['waitKind']??null,'message'=>$waiting?($result['error']??'Waiting for FAA request limit.'):null,
+        'lastBulkAttemptAt'=>$limits['lastBulkAt']>0?gmdate('Y-m-d\TH:i:s\Z',$limits['lastBulkAt']):null,
+        'nextBulkAllowedAt'=>$limits['lastBulkAt']>0?gmdate('Y-m-d\TH:i:s\Z',$limits['lastBulkAt']+86400):null,
+        'lastDataAttemptAt'=>$limits['lastDataAt']>0?gmdate('Y-m-d\TH:i:s\Z',$limits['lastDataAt']):null,
+        'requestId'=>$result['requestId']??$result['catchup']['requestId']??$GLOBALS['nmsRequestId']??$checkpoint['requestId']??null,
+        'syncThrough'=>$result['syncThrough']??$result['catchup']['syncThrough']??null,
+        'olderReplayed'=>$result['olderReplayed']??0,'rawArchiveFailures'=>$result['rawArchiveFailures']??0,
+        'geometryWarnings'=>$result['geometryWarnings']??$result['catchup']['geometryWarnings']??0,
+        'geometryIssues'=>$result['geometryIssues']??$result['catchup']['geometryIssues']??[],
+        'geometryDiagnostics'=>$result['geometryDiagnostics']??$result['catchup']['geometryDiagnostics']??null,
+        'referenceResolution'=>$result['referenceResolution']??$result['catchup']['referenceResolution']??null,
+        'checklistVerification'=>$result['checklistVerification']??$checkpoint['verification']??null,'error'=>$error
+    ];
+    if($ok&&(!array_key_exists('complete',$result)||$result['complete']===true)){
+        try{$result['retentionCleanup']=nmsCleanupOldNotams($pdo,$environment,3,false);}catch(Throwable $e){$final['maintenanceWarning']='NOTAM retention cleanup failed: '.nmsSafeError($e->getMessage());}
+    }
+    nmsCronWriteState($environment,$final);
+    if($ok&&(!array_key_exists('complete',$result)||$result['complete']===true)){
+        try{$syncInfo=listSyncInfo($pdo);if($syncInfo['ready'])listReferenceBundle($pdo,new DateTimeImmutable(gmdate('Y-m-d H:i:00'),new DateTimeZone('UTC')),$syncInfo);}catch(Throwable){}
+    }
+    nmsCronLog('Result: '.json_encode(nmsCronResultSummary($result),JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE));
+    exit($ok||$waiting?0:1);
+}catch(Throwable $e){
+    $message=nmsSafeError($e->getMessage());
+    if($pdo instanceof PDO)try{if($pdo->inTransaction())$pdo->rollBack();nmsStoreSyncError($pdo,$environment,$message);}catch(Throwable){}
+    $result=['ok'=>false,'mode'=>$mode==='blocked'?'blocked':'exception','environment'=>$environment,'running'=>false,'error'=>$message,'requestId'=>$GLOBALS['nmsRequestId']??null];
+    try{nmsCronWriteState($environment,$result);}catch(Throwable){}
+    nmsCronLog('ERROR: '.json_encode(nmsCronResultSummary($result),JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE));exit(1);
+}finally{flock($lock,LOCK_UN);fclose($lock);}

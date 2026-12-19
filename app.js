@@ -376,7 +376,7 @@
     }
 
     function syncMessage(dataStatus) {
-      const labels={"not-initialized":"İlk NOTAM yüklemesi henüz başlamadı.",initializing:"İlk NOTAM yüklemesi sürüyor; liste eksik olabilir.",recovering:"Veri kurtarılıyor; liste eksik olabilir.",syncing:"FAA güncellemeleri işleniyor.",stale:"NOTAM verisi güncel değil.",error:"NOTAM senkronizasyonu başarısız; veriye güvenilmemeli.",unknown:"NOTAM veri güncelliği doğrulanamadı."};
+      const labels={"not-initialized":"İlk NOTAM yüklemesi henüz başlamadı.",initializing:"İlk NOTAM yüklemesi sürüyor; liste eksik olabilir.",recovering:"Veri kurtarılıyor; liste eksik olabilir.",waiting:"FAA sorgu limiti nedeniyle ilk yükleme veya kurtarma bekliyor; veri eksik olabilir.",syncing:"FAA güncellemeleri işleniyor.",stale:"NOTAM verisi güncel değil.",error:"NOTAM senkronizasyonu başarısız; veriye güvenilmemeli.",unknown:"NOTAM veri güncelliği doğrulanamadı."};
       if(dataStatus?.ready)return "";
       return labels[dataStatus?.status]||labels.unknown;
     }
