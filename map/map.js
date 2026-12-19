@@ -8,10 +8,10 @@
   }
 
   const api = {
-    navdata:"/main/api/navdata.php",
-    notam:"/main/api/notam.php",
-    wafs:"/main/api/wafs.php",
-    adsb:"/main/api/adsb.php"
+    navdata:"/api/navdata.php",
+    notam:"/api/notam.php",
+    wafs:"/api/wafs.php",
+    adsb:"/api/adsb.php"
   };
   const esc = value => String(value ?? "")
     .replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");

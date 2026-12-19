@@ -13,7 +13,7 @@ const NMS_USER_AGENT = 'YulCaribe-NMS/1.0 (+https://yulcaribe.com)';
 
 function nmsPrivateConfig(): array {
     $fileConfig = [];
-    $configPath = dirname(__DIR__, 3) . '/data.php';
+    $configPath = dirname(__DIR__, 2) . '/data.php';
     if (is_file($configPath)) {
         $root = require $configPath;
         if (is_array($root) && isset($root['nms']) && is_array($root['nms'])) $fileConfig = $root['nms'];
@@ -196,7 +196,7 @@ function nmsDb(): PDO {
     static $pdo = null;
     if ($pdo instanceof PDO) return $pdo;
     if (!extension_loaded('pdo_mysql')) throw new RuntimeException('PDO MySQL is not enabled.');
-    $configPath = dirname(__DIR__, 3) . '/data.php';
+    $configPath = dirname(__DIR__, 2) . '/data.php';
     if (!is_file($configPath)) throw new RuntimeException('Database configuration was not found.');
     $cfg = require $configPath;
     if (!is_array($cfg)) throw new RuntimeException('Database configuration is invalid.');
@@ -569,7 +569,7 @@ function nmsCronStatePath(string$environment):string{return ycNmsStatePath($envi
 function nmsCronLogDir():string{return ycRuntimeDir('nms');}
 function nmsCronCleanupLogs(int$days=3):void{ycRuntimeCleanup($days);}
 function nmsCronCleanupLegacyLog(int$days=3):void{
-    $path=dirname(__DIR__,3).'/nms_cron.log';
+    $path=dirname(__DIR__,2).'/nms_cron.log';
     if(!is_file($path)||is_link($path))return;
     $mtime=@filemtime($path);$cutoff=time()-max(1,$days)*86400;
     if($mtime!==false&&$mtime<$cutoff)@unlink($path);

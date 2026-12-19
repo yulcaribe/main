@@ -97,7 +97,7 @@ function method(string $expected): void {
     $actual = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
     if ($actual !== strtoupper($expected)) {header('Allow: ' . strtoupper($expected));out(405, ['ok'=>false,'error'=>'HTTP method not allowed.']);}
 }
-function configPath(): string {return dirname(__DIR__, 3) . '/data.php';}
+function configPath(): string {return dirname(__DIR__, 2) . '/data.php';}
 function loadConfig(): array {
     $path = configPath();if (!is_file($path)) throw new RuntimeException('Configuration unavailable.');
     $cfg = require $path;if (!is_array($cfg)) throw new RuntimeException('Configuration invalid.');return $cfg;
@@ -106,7 +106,7 @@ function sessionStart(): void {
     if (session_status() === PHP_SESSION_ACTIVE) return;
     ini_set('session.use_strict_mode','1');ini_set('session.use_only_cookies','1');ini_set('session.use_trans_sid','0');
     session_name('yulcaribe_health');
-    session_set_cookie_params(['lifetime'=>0,'path'=>'/main/','secure'=>true,'httponly'=>true,'samesite'=>'Strict']);
+    session_set_cookie_params(['lifetime'=>0,'path'=>'/','secure'=>true,'httponly'=>true,'samesite'=>'Strict']);
     session_start();
 }
 function adminKey(): string {
@@ -136,7 +136,7 @@ function login(string $password): bool {
 }
 function logout(): void {
     sessionStart();$_SESSION=[];
-    if(ini_get('session.use_cookies')){$params=session_get_cookie_params();setcookie(session_name(),'', ['expires'=>time()-42000,'path'=>$params['path']?:'/main/','domain'=>$params['domain']?:'','secure'=>(bool)$params['secure'],'httponly'=>(bool)$params['httponly'],'samesite'=>'Strict']);}
+    if(ini_get('session.use_cookies')){$params=session_get_cookie_params();setcookie(session_name(),'', ['expires'=>time()-42000,'path'=>$params['path']?:'/','domain'=>$params['domain']?:'','secure'=>(bool)$params['secure'],'httponly'=>(bool)$params['httponly'],'samesite'=>'Strict']);}
     session_destroy();
 }
 
@@ -189,15 +189,15 @@ function jobs(array $local):array{
 }
 function baseUrl():string{return'https://yulcaribe.com';}
 function httpProbe(string$url,bool$head=false,int$timeout=10):array{
-    if(!function_exists('curl_init'))return['ok'=>false,'status'=>0,'ms'=>null,'error'=>'HTTP client unavailable.'];$ch=curl_init($url);curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_FOLLOWLOCATION=>true,CURLOPT_MAXREDIRS=>3,CURLOPT_CONNECTTIMEOUT=>4,CURLOPT_TIMEOUT=>$timeout,CURLOPT_USERAGENT=>'YulCaribe-Health/1.0',CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_SSL_VERIFYHOST=>2,CURLOPT_NOBODY=>$head,CURLOPT_HTTPHEADER=>array_merge(['Accept: application/json,text/html,image/*;q=0.8,*/*;q=0.5'],str_starts_with($url,baseUrl().'/main/api/')?['Origin: https://yulcaribe.com']:[])]);$started=microtime(true);$body=curl_exec($ch);$status=(int)curl_getinfo($ch,CURLINFO_HTTP_CODE);$error=curl_error($ch);curl_close($ch);if($error!=='')error_log('[health-http] '.$error);return['ok'=>$body!==false&&$status>=200&&$status<400,'status'=>$status,'ms'=>round((microtime(true)-$started)*1000,1),'body'=>$head?null:$body,'error'=>$body===false?'Request failed.':null];
+    if(!function_exists('curl_init'))return['ok'=>false,'status'=>0,'ms'=>null,'error'=>'HTTP client unavailable.'];$ch=curl_init($url);curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_FOLLOWLOCATION=>true,CURLOPT_MAXREDIRS=>3,CURLOPT_CONNECTTIMEOUT=>4,CURLOPT_TIMEOUT=>$timeout,CURLOPT_USERAGENT=>'YulCaribe-Health/1.0',CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_SSL_VERIFYHOST=>2,CURLOPT_NOBODY=>$head,CURLOPT_HTTPHEADER=>array_merge(['Accept: application/json,text/html,image/*;q=0.8,*/*;q=0.5'],str_starts_with($url,baseUrl().'/api/')?['Origin: https://yulcaribe.com']:[])]);$started=microtime(true);$body=curl_exec($ch);$status=(int)curl_getinfo($ch,CURLINFO_HTTP_CODE);$error=curl_error($ch);curl_close($ch);if($error!=='')error_log('[health-http] '.$error);return['ok'=>$body!==false&&$status>=200&&$status<400,'status'=>$status,'ms'=>round((microtime(true)-$started)*1000,1),'body'=>$head?null:$body,'error'=>$body===false?'Request failed.':null];
 }
 function jsonProbe(string$path,int$timeout=12):array{$probe=httpProbe(baseUrl().$path,false,$timeout);$json=is_string($probe['body']??null)?json_decode((string)$probe['body'],true):null;$semantic=is_array($json)&&(($json['ok']??false)===true);return['ok'=>$probe['ok']&&$semantic,'status'=>$probe['status'],'ms'=>$probe['ms'],'error'=>$probe['ok']&&$semantic?null:'Service check failed.','meta'=>is_array($json)?['resource'=>$json['resource']??null,'mode'=>$json['mode']??null,'source'=>$json['source']??null,'count'=>$json['count']??$json['total']??$json['records']??null,'upstreamStatus'=>$json['upstreamStatus']??null]:null];}
 function probePath():string{return ycRuntimeStatePath('health_probe.json');}
 function networkProbe(bool$force):?array{
     if(!$force)return ycRuntimeReadJson(probePath(),1048576);
     ycRateLimit('health-probe',1.0/30.0,3);if(session_status()===PHP_SESSION_ACTIVE)session_write_close();
-    $api=['metartaf'=>jsonProbe('/main/api/metartaf.php?icao=LTAI'),'navdata'=>jsonProbe('/main/api/navdata.php?action=health'),'notam'=>jsonProbe('/main/api/notam.php?action=health'),'wafs'=>jsonProbe('/main/api/wafs.php?action=status&fl=300'),'adsb'=>jsonProbe('/main/api/adsb.php?action=status&box=36.500000,37.300000,30.000000,31.200000',14)];
-    $mapPage=httpProbe(baseUrl().'/main/map/',false,10);unset($mapPage['body']);$mapScript=httpProbe(baseUrl().'/main/map/map.js',true,10);$maplibre=httpProbe('https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js',true,8);$osm=httpProbe('https://tile.openstreetmap.org/0/0/0.png',true,8);$wafsFeed=jsonProbe('/main/api/wafs.php?action=health&fl=300',14);$faa=nmsAuthProbe();
+    $api=['metartaf'=>jsonProbe('/api/metartaf.php?icao=LTAI'),'navdata'=>jsonProbe('/api/navdata.php?action=health'),'notam'=>jsonProbe('/api/notam.php?action=health'),'wafs'=>jsonProbe('/api/wafs.php?action=status&fl=300'),'adsb'=>jsonProbe('/api/adsb.php?action=status&box=36.500000,37.300000,30.000000,31.200000',14)];
+    $mapPage=httpProbe(baseUrl().'/map/',false,10);unset($mapPage['body']);$mapScript=httpProbe(baseUrl().'/map/map.js',true,10);$maplibre=httpProbe('https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js',true,8);$osm=httpProbe('https://tile.openstreetmap.org/0/0/0.png',true,8);$wafsFeed=jsonProbe('/api/wafs.php?action=health&fl=300',14);$faa=nmsAuthProbe();
     $result=['checkedAt'=>gmdate('c'),'api'=>$api,'mapPage'=>$mapPage,'mapScript'=>$mapScript,'maplibre'=>$maplibre,'osm'=>$osm,'wafsFeed'=>$wafsFeed,'faa'=>$faa];ycRuntimeWriteJson(probePath(),$result);
     $failed=[];foreach($api as$name=>$probe)if(!($probe['ok']??false))$failed[]=$name;foreach(['mapPage'=>$mapPage,'mapScript'=>$mapScript,'maplibre'=>$maplibre,'osm'=>$osm,'wafsFeed'=>$wafsFeed,'faa'=>$faa]as$name=>$probe)if(!($probe['ok']??false))$failed[]=$name;
     healthLog($failed?'WARNING':'INFO','Connection probe completed.',['failed'=>$failed,'count'=>count($failed)]);return$result;

@@ -34,7 +34,7 @@
     if (!host || host.querySelector(".yc-header-tools")) return;
     const tools = document.createElement("div");
     tools.className = "yc-header-tools";
-    tools.innerHTML = `<span class="yc-utc-clock" aria-label="UTC time"></span><a class="yc-weather-link" href="/main/">METAR / TAF</a><div class="yc-language" role="group" aria-label="Language"><button type="button" data-global-language="tr">TR</button><button type="button" data-global-language="en">EN</button></div>`;
+    tools.innerHTML = `<span class="yc-utc-clock" aria-label="UTC time"></span><a class="yc-weather-link" href="/">METAR / TAF</a><div class="yc-language" role="group" aria-label="Language"><button type="button" data-global-language="tr">TR</button><button type="button" data-global-language="en">EN</button></div>`;
     host.appendChild(tools);
 
     const clock = tools.querySelector(".yc-utc-clock");
@@ -290,7 +290,7 @@
       feedback(`${unique.join(" · ")} · ${text("loading", language === "en" ? "Loading" : "Yükleniyor")}`);
       const query = new URLSearchParams({stations:unique.join(","),metar:metarToggle.checked ? "1" : "0",taf:tafToggle.checked ? "1" : "0"});
       try {
-        const response = await fetch(`/main/api/metartaf.php?${query}`, {cache:"no-store",signal:requestController.signal,headers:{Accept:"application/json"}});
+        const response = await fetch(`/api/metartaf.php?${query}`, {cache:"no-store",signal:requestController.signal,headers:{Accept:"application/json"}});
         const data = await response.json().catch(() => null);
         if (requestController !== controller || requestController.signal.aborted) return;
         if (!response.ok || !data?.ok) throw new Error(data?.error || `HTTP ${response.status}`);
@@ -346,7 +346,7 @@
 
     async function loadFilters() {
       try {
-        const response = await fetch("/main/api/notam.php?action=filters", {cache:"default"});
+        const response = await fetch("/api/notam.php?action=filters", {cache:"default"});
         const data = await response.json();
         if (!response.ok || !data?.ok) throw new Error();
         addOptions(fields.type, data.options?.type); addOptions(fields.classification, data.options?.classification); addOptions(fields.scope, data.options?.scope); addOptions(fields.traffic, data.options?.traffic);
@@ -399,7 +399,7 @@
       if (fields.status) fields.status.textContent = "FAA NMS verisi yükleniyor…";
       if (fields.apply) fields.apply.disabled = true;
       try {
-        const response = await fetch(`/main/api/notam.php?${q}`, {cache:"no-store",signal:controller.signal});
+        const response = await fetch(`/api/notam.php?${q}`, {cache:"no-store",signal:controller.signal});
         const payload = await response.json().catch(() => null);
         if (!response.ok || !payload?.ok) throw new Error(payload?.error || `HTTP ${response.status}`);
         currentPage = Number(payload.paging?.page) || 1;

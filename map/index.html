@@ -7,8 +7,8 @@
   <meta name="description" content="YulCaribe aviation map: charts, NOTAM, WAFS and live aircraft.">
   <title>Map | YulCaribe</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
-  <link rel="stylesheet" href="/main/app.css?v=2">
-  <link rel="stylesheet" href="/main/map/map.css?v=10">
+  <link rel="stylesheet" href="/app.css?v=2">
+  <link rel="stylesheet" href="/map/map.css?v=10">
   <style>
     @keyframes yc-status-spin{to{transform:rotate(360deg)}}
     .map-status .dot.loading{width:10px;height:10px;background:transparent!important;border:2px solid #555;border-top-color:#fff;animation:yc-status-spin .7s linear infinite}
@@ -22,7 +22,7 @@
   </div>
 
   <header class="map-topbar">
-    <a class="map-brand" href="/main/">YulCaribe</a>
+    <a class="map-brand" href="/">YulCaribe</a>
     <div class="map-search" id="search-shell">
       <input id="nav-search" type="search" autocomplete="off" spellcheck="false" placeholder="Flight / Reg / ICAO / Airport / Waypoint" aria-label="Haritada ara">
       <div class="search-results" id="search-results"></div>
@@ -93,10 +93,10 @@
   <div class="zoom-hint" id="zoom-hint">Navdata için biraz yaklaş · z5+</div>
 
   <nav class="bottom-nav map-bottom-nav" aria-label="Ana navigasyon">
-    <a href="/main/" data-nav="home">HOME</a><a href="/main/map/" data-nav="map" aria-current="page">MAP</a><a href="/main/notam/" data-nav="notam">NOTAM</a>
+    <a href="/" data-nav="home">HOME</a><a href="/map/" data-nav="map" aria-current="page">MAP</a><a href="/notam/" data-nav="notam">NOTAM</a>
   </nav>
 
-  <script src="/main/app.js?v=2" defer></script>
+  <script src="/app.js?v=2" defer></script>
   <script>
     (() => {
       const detail=document.getElementById('boot-detail');
@@ -107,13 +107,13 @@
           try{await load('https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js')}catch(_){await load('https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js')}
           detail.textContent='Katman motorları hazırlanıyor…';
           await Promise.all([
-            load('/main/map/charts.js?v=1'),
-            load('/main/map/notam.js?v=3'),
-            load('/main/map/adsb.js?v=2'),
-            load('/main/map/wafs.js?v=1')
+            load('/map/charts.js?v=1'),
+            load('/map/notam.js?v=3'),
+            load('/map/adsb.js?v=2'),
+            load('/map/wafs.js?v=1')
           ]);
           detail.textContent='Harita hazırlanıyor…';
-          await load('/main/map/map.js?v=10');
+          await load('/map/map.js?v=10');
         }catch(error){console.error(error);detail.textContent='Harita yüklenemedi.'}
       })();
     })();

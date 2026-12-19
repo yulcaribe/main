@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
-    <loc>https://yulcaribe.com/main/</loc>
+    <loc>https://yulcaribe.com/</loc>
   </url>
   <url>
-    <loc>https://yulcaribe.com/main/notam/</loc>
+    <loc>https://yulcaribe.com/notam/</loc>
   </url>
   <url>
-    <loc>https://yulcaribe.com/main/map/</loc>
+    <loc>https://yulcaribe.com/map/</loc>
   </url>
 </urlset>

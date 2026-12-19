@@ -6,10 +6,10 @@
   <meta name="theme-color" content="#000000">
   <meta name="robots" content="noindex,nofollow">
   <title>System Health | YulCaribe</title>
-  <link rel="stylesheet" href="/main/app.css?v=3">
+  <link rel="stylesheet" href="/app.css?v=3">
 </head>
 <body data-page="health">
-  <header class="app-header"><a class="app-brand" href="/main/">YulCaribe</a></header>
+  <header class="app-header"><a class="app-brand" href="/">YulCaribe</a></header>
   <main class="app-main">
     <section class="page-section">
       <div class="section-title-row"><h1>System Health</h1><span id="health-time" class="source-line"></span></div>
@@ -110,12 +110,12 @@
     </section>
   </main>
 
-  <nav class="bottom-nav" aria-label="Main navigation"><a href="/main/" data-nav="home">HOME</a><a href="/main/map/" data-nav="map">MAP</a><a href="/main/notam/" data-nav="notam">NOTAM</a></nav>
+  <nav class="bottom-nav" aria-label="Main navigation"><a href="/" data-nav="home">HOME</a><a href="/map/" data-nav="map">MAP</a><a href="/notam/" data-nav="notam">NOTAM</a></nav>
 
 <script>
 (() => {
   "use strict";
-  const API = "/main/api/health.php";
+  const API = "/api/health.php";
   const $ = id => document.getElementById(id);
   const esc = value => String(value ?? "").replace(/[&<>\"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'\"':"&quot;"}[c]));
   let snapshot=null,notamsLoaded=false,logFilesLoaded=false,settingsTouched=false,latestNotams=[];
@@ -172,7 +172,7 @@
 
     $("health-api").innerHTML=Object.keys(files).map(name=>row(name,`${files[name]?"FILE OK":"FILE MISSING"}${api[name]?" · "+esc(probeLabel(api[name])):""}`)).join("");
     $("health-db").innerHTML=[row("Connection",label(dbState)),row("Server",esc(db.serverVersion||"—")),row("Host",esc(db.host||"—")),row("Port",esc(db.port||"—")),row("Database",esc(db.database||"—")),row("DB User",esc(db.user||"—")),row("Latency",db.latencyMs!=null?esc(db.latencyMs+" ms"):"—")].join("");$("health-db-counts").textContent=JSON.stringify(db.counts||{},null,2);
-    $("health-map").innerHTML=[row("/main/map/",esc(probeLabel(net.mapPage))),row("map.js",esc(probeLabel(net.mapScript))),row("MapLibre",esc(probeLabel(net.maplibre))),row("OSM Tiles",esc(probeLabel(net.osm))),row("Navdata layer",esc(probeLabel(api.navdata))),row("NOTAM layer",esc(probeLabel(api.notam)))].join("");
+    $("health-map").innerHTML=[row("/map/",esc(probeLabel(net.mapPage))),row("map.js",esc(probeLabel(net.mapScript))),row("MapLibre",esc(probeLabel(net.maplibre))),row("OSM Tiles",esc(probeLabel(net.osm))),row("Navdata layer",esc(probeLabel(api.navdata))),row("NOTAM layer",esc(probeLabel(api.notam)))].join("");
     $("health-weather").innerHTML=[row("METAR / TAF API",esc(probeLabel(api.metartaf))),row("WAFS API",esc(probeLabel(api.wafs))),row("AWC WAFS feed",esc(probeLabel(net.wafsFeed)))].join("");
     $("health-adsb").innerHTML=[row("ADS-B API",esc(probeLabel(api.adsb))),row("Source",esc(api.adsb?.meta?.source||"TheAirTraffic")),row("Mode",esc(api.adsb?.meta?.mode||"binCraft+zstd")),row("Upstream HTTP",esc(api.adsb?.meta?.upstreamStatus??"—"))].join("");
     $("health-nms").innerHTML=[row("Environment",esc(nmsConfig.environment||"—")),row("FAA Credentials",nmsConfig.credentialsConfigured?"Configured":"Missing"),row("FAA Auth",esc(probeLabel(net.faa))),row("Sync Health",esc(local.syncHealth||"—")),row("Sync Age",local.syncAgeSeconds!=null?esc(local.syncAgeSeconds+" s"):"—"),row("Latest NOTAM",esc(local.latestNotamUpdate||"—")),row("Last batch received",cron.received!=null?esc(cron.received):"—"),row("Last batch processed",cron.processed!=null?esc(cron.processed):"—"),row("Last batch skipped",cron.skipped!=null?esc(cron.skipped):"—"),row("Last batch geometry warnings",esc(geometryWarnings)),row("Recent issues · 3 days",esc(recentIssues.length)),row("Unresolved geometry issues",esc(unresolvedGeometry)),row("Resolved by text fallback",esc(geometryDiagnostics.resolvedByFallback??0)),row("Resolved by referenced NOTAM",esc(geometryDiagnostics.resolvedByReference??0)),row("Geometry not applicable",esc(geometryDiagnostics.notApplicable??0)),row("Last geometry warning",esc(geometryDiagnostics.lastWarningAt||"—")),row("Total",esc(local.counts?.total??"—")),row("Active",esc(local.counts?.active??"—")),row("Future",esc(local.counts?.future??"—")),row("Expired",esc(local.counts?.expired??"—")),row("Cancelled",esc(local.counts?.cancelled??"—")),row("PERM",esc(local.counts?.permanent??"—"))].join("");
@@ -201,6 +201,6 @@
   req("session").then(data=>{if(data.authenticated){showDashboard();load(true);}else showLogin();}).catch(()=>showLogin("Health API unavailable."));setInterval(()=>{if(!document.hidden&&!$("health-dashboard").hidden)load(false);},30000);
 })();
 </script>
-<script src="/main/i18n.js?v=1" defer></script><script src="/main/app.js?v=3" defer></script>
+<script src="/i18n.js?v=1" defer></script><script src="/app.js?v=3" defer></script>
 </body>
 </html>

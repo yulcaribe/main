@@ -119,7 +119,7 @@ function navDb(): ?PDO {
     if ($loaded) return $pdo;
     $loaded = true;
     if (!extension_loaded('pdo_mysql')) return null;
-    $path = dirname(__DIR__, 3) . '/data.php';
+    $path = dirname(__DIR__, 2) . '/data.php';
     if (!is_file($path)) return null;
     try {
         $cfg = require $path;

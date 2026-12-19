@@ -117,7 +117,7 @@ function db(): PDO {
     if ($pdo instanceof PDO) return $pdo;
     if (!extension_loaded('pdo_mysql')) out(500, ['ok'=>false,'error'=>'Veritabanı kullanılamıyor.']);
 
-    $path = dirname(__DIR__, 3) . '/data.php';
+    $path = dirname(__DIR__, 2) . '/data.php';
     if (!is_file($path)) out(500, ['ok'=>false,'error'=>'Veritabanı yapılandırması bulunamadı.']);
     $cfg = require $path;
     if (!is_array($cfg)) out(500, ['ok'=>false,'error'=>'Veritabanı yapılandırması geçersiz.']);
