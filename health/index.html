@@ -81,9 +81,15 @@
 
         <details id="health-logs-section" class="plain-block">
           <summary class="plain-block-head"><strong>Log Files</strong><span class="badge valid">3 DAYS</span></summary>
-          <p class="source-line">Files are listed by date. Contents are not loaded into this page; downloads are streamed directly from disk.</p>
+          <p class="source-line">Files are listed by date. Select Read to view the log here, or Download to save the full file.</p>
           <div class="filter-actions"><button id="health-log-files-refresh" type="button">Refresh files</button></div>
           <div id="health-log-status" class="status-line" aria-live="polite"></div>
+          <section id="health-log-viewer" class="plain-block" hidden>
+            <div class="plain-block-head"><strong id="health-log-title">Log</strong><button id="health-log-close" type="button">Close</button></div>
+            <div class="filter-actions"><button id="health-log-prev" type="button">Earlier</button><button id="health-log-next" type="button">Later</button><button id="health-log-reopen" type="button">Refresh view</button></div>
+            <p id="health-log-position" class="source-line" aria-live="polite"></p>
+            <pre id="health-log-content" tabindex="0" style="max-height:65vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+          </section>
           <div id="health-log-files" class="results"><div class="empty-box">Open this section to list log files.</div></div>
         </details>
 
@@ -131,7 +137,7 @@
   function label(state){return ({ok:"OK",stale:"STALE",delayed:"DELAYED",warn:"WARNING",warning:"WARNING",error:"ERROR",initializing:"INITIAL LOAD",recovering:"RECOVERING",syncing:"SYNCING",waiting:"WAITING (FAA LIMIT)",paused:"PAUSED","not-initialized":"NOT INITIALIZED",unknown:"UNKNOWN"})[state]||"UNKNOWN";}
   function badge(id,state){const el=$(id);if(!el)return;el.textContent=label(state);el.className=`badge ${state==="ok"?"valid":state==="error"?"cancelled":["warn","warning","stale","delayed","initializing","recovering","syncing","not-initialized","waiting","paused"].includes(state)?"future":""}`;}
   function probeLabel(probe){if(!probe)return"Not tested";return[label(probeState(probe)),probe.status?`HTTP ${probe.status}`:"",probe.ms!=null?`${probe.ms} ms`:""].filter(Boolean).join(" · ");}
-  function showLogin(message=""){$("health-login").hidden=false;$("health-dashboard").hidden=true;$("health-login-status").textContent=message;}
+  function showLogin(message=""){closeLogView();$("health-login").hidden=false;$("health-dashboard").hidden=true;$("health-login-status").textContent=message;}
   function showDashboard(){$("health-login").hidden=true;$("health-dashboard").hidden=false;}
   function canManualSync(local){
     if(!local?.state?.last_full_load||!["ok","delayed","stale"].includes(local.syncHealth)||local.syncAgeSeconds==null||Number(local.syncAgeSeconds)>22*3600||local.cronState?.running)return false;
@@ -153,7 +159,8 @@
     const apiState=combine(Object.values(files).map(v=>v?"ok":"error").concat(["metartaf","notam","navdata","wafs","adsb"].map(k=>probeFresh?probeState(api[k]):"unknown"),liveFailures.map(()=>"error")));
     const dbState=db.ok?"ok":"error",mapState=probeFresh?combine([probeState(net.mapPage),probeState(net.mapScript),probeState(net.maplibre),probeState(net.osm),probeState(api.navdata),probeState(api.notam)]):"unknown",weatherState=probeFresh?combine([probeState(api.metartaf),probeState(api.wafs),probeState(net.wafsFeed)]):"unknown",adsbState=probeFresh?probeState(api.adsb):"unknown";
     const syncState=nmsConfig.credentialsConfigured===false?"error":local.syncHealth||"unknown";
-    const notamState=syncState==="ok"&&(recentIssues.length||unresolvedGeometry||skipped)?"warn":syncState;
+    const referenceIndex=cron.referenceIndex||{};
+    const notamState=syncState==="ok"&&(recentIssues.length||unresolvedGeometry||skipped||referenceIndex.status!=="ready")?"warn":syncState;
     const jobsSeverity=jobs.cron?.status||"unknown";
     const rawAge=jobs.cron?.ageSeconds,cronAge=rawAge==null?null:Number(rawAge),hasCronAge=cronAge!==null&&Number.isFinite(cronAge)&&cronAge>=0;
     const cronLastResult=cron.running?"syncing":cron.rateLimitedLocally?"waiting":cron.pausedForNextCron?"paused":cron.ok===true?"ok":cron.ok===false?"error":"unknown";
@@ -175,6 +182,8 @@
       row("Current phase",esc(phaseLabel)),
       row("Initial Load",loadingPhase?esc(progressValid?processed.toLocaleString("en-US")+" / "+expected.toLocaleString("en-US")+" records":cron.scanned!=null?Number(cron.scanned).toLocaleString("en-US")+" records scanned":"In progress"):local.state?.last_full_load?esc("Completed · "+local.state.last_full_load+" UTC"):"Not completed"),
       row("Last successful FAA update (UTC)",esc(local.state?.last_successful_sync||"Not yet available")),
+      row("NOTAM reference index",esc(referenceIndex.status==="ready"?("READY · "+(referenceIndex.events??"—")+" events · "+(referenceIndex.durationMs??"—")+" ms"):referenceIndex.status==="error"?"ERROR · "+(referenceIndex.error||"Build failed"):cron.running?"BUILD / SYNC IN PROGRESS":referenceIndex.status==="pending"?"PENDING · waiting for current index":"Not yet built")),
+      ...(referenceIndex.builtAt?[row("Reference index built (UTC)",esc(referenceIndex.builtAt))]:[]),
       row("Data age",local.syncAgeSeconds==null?"—":esc(duration(local.syncAgeSeconds))),
       row("Cron result",esc(label(cronLastResult))),
       row("Cron heartbeat",hasCronAge?esc(label(cronFreshness)):"Not yet verified"),
@@ -236,7 +245,44 @@
   function healthNotamIdent(item){const n=item?.raw?.properties?.coreNOTAMData?.notam||{},series=String(n.series||"").trim().toUpperCase(),number=String(n.number||"").trim().toUpperCase(),year=String(n.year||"").trim();let ident=number&&series&&number.startsWith(series)?number:series+number;if(!ident)ident=String(item?.parsed?.ident||item?.parsed?.id||"NOTAM");if(year&&!/\/\d{2}$/.test(ident))ident+="/"+year.slice(-2);return ident;}
   async function loadNotams(){if(notamsLoaded)return;const data=await req("notams&limit=20");latestNotams=data.items||[];latestNotams.forEach(x=>{if(x?.parsed)x.parsed.ident=healthNotamIdent(x);});notamsLoaded=true;$("health-notam-list").innerHTML=latestNotams.map((x,i)=>`<button type="button" class="notam-card" data-health-notam="${i}"><strong>${esc(x.parsed.ident)}</strong><span class="notam-location">${esc(x.parsed.location||"")}</span><span class="source-line">${esc(x.parsed.status||"")} · ${esc(x.parsed.lastUpdated||"")}</span></button>`).join("")||'<div class="empty-box">No NOTAM records.</div>';document.querySelectorAll("[data-health-notam]").forEach(button=>button.addEventListener("click",()=>{const x=latestNotams[Number(button.dataset.healthNotam)];$("health-notam-parsed").textContent=JSON.stringify(x.parsed,null,2);$("health-notam-raw").textContent=typeof x.raw==="string"?x.raw:JSON.stringify(x.raw,null,2);}));}
 
-  async function loadLogFiles(){const status=$("health-log-status");status.textContent="Loading file list…";const data=await req("log-files");logFilesLoaded=true;const files=data.files||[];$("health-log-files").innerHTML=files.length?files.map(file=>`<div class="notam-card"><strong>${esc(file.file)}</strong><span class="source-line">${esc(file.type)} · ${esc(file.date)} · ${esc(bytes(file.bytes))}</span><button type="button" data-log-type="${esc(file.type)}" data-log-file="${esc(file.file)}">Download</button></div>`).join(""):'<div class="empty-box">No log files yet.</div>';document.querySelectorAll("[data-log-file]").forEach(button=>button.addEventListener("click",()=>{const type=button.dataset.logType||"",file=button.dataset.logFile||"";const link=document.createElement("a");link.href=`${API}?action=log-download&type=${encodeURIComponent(type)}&file=${encodeURIComponent(file)}`;link.download=file;document.body.appendChild(link);link.click();link.remove();}));status.textContent=`${files.length} file(s) · ${data.retentionDays||3} day retention.`;}
+  let selectedLog=null,logViewGeneration=0,logViewPage=null;
+  function closeLogView(){logViewGeneration++;selectedLog=null;logViewPage=null;$("health-log-viewer").hidden=true;$("health-log-content").textContent="";$("health-log-position").textContent="";}
+  async function viewLog(file,offset=null){
+    const generation=++logViewGeneration;selectedLog=file;logViewPage=null;
+    $("health-log-viewer").hidden=false;$("health-log-title").textContent=file.file;
+    $("health-log-content").textContent="Loading…";$("health-log-position").textContent="";
+    $("health-log-prev").disabled=$("health-log-next").disabled=$("health-log-reopen").disabled=true;
+    try{
+      const query="log-read&type="+encodeURIComponent(file.type)+"&file="+encodeURIComponent(file.file)+(offset===null?"":"&offset="+encodeURIComponent(String(offset)));
+      const data=await req(query);if(generation!==logViewGeneration)return;
+      logViewPage=data;
+      const pre=$("health-log-content");pre.textContent=data.text||"(Empty log)";
+      pre.scrollTop=offset===null&&!data.compressed?pre.scrollHeight:0;
+      $("health-log-position").textContent=(data.compressed?"Decompressed preview":"File")+" · bytes "+data.offset.toLocaleString("en-US")+"–"+data.endOffset.toLocaleString("en-US")+(data.size==null?"":" / "+data.size.toLocaleString("en-US"))+(data.previewLimited?" · Preview limit reached; use Download for the full archive.":"");
+      $("health-log-prev").disabled=data.previousOffset==null;$("health-log-next").disabled=data.nextOffset==null;
+    }catch(error){if(generation!==logViewGeneration)return;if(String(error.message).includes("authentication")){showLogin("Session expired.");return;}$("health-log-content").textContent=error.message;}
+    finally{if(generation===logViewGeneration)$("health-log-reopen").disabled=false;}
+  }
+  function downloadLog(file){const link=document.createElement("a");link.href=API+"?action=log-download&type="+encodeURIComponent(file.type)+"&file="+encodeURIComponent(file.file);link.download=file.file;document.body.appendChild(link);link.click();link.remove();}
+  async function loadLogFiles(){
+    const status=$("health-log-status");status.textContent="Loading file list…";
+    const data=await req("log-files");logFilesLoaded=true;const files=data.files||[],list=$("health-log-files");list.textContent="";
+    if(!files.length){const empty=document.createElement("div");empty.className="empty-box";empty.textContent="No log files yet.";list.appendChild(empty);}
+    files.forEach(file=>{
+      const card=document.createElement("div");card.className="notam-card";
+      const title=document.createElement("strong");title.textContent=file.file;
+      const detail=document.createElement("span");detail.className="source-line";detail.textContent=file.type+" · "+file.date+" · "+bytes(file.bytes);
+      const actions=document.createElement("div");actions.className="filter-actions";
+      const read=document.createElement("button");read.type="button";read.textContent="Read";read.onclick=()=>{viewLog(file);$("health-log-viewer").scrollIntoView({block:"nearest"});};
+      const download=document.createElement("button");download.type="button";download.textContent="Download";download.onclick=()=>downloadLog(file);
+      actions.append(read,download);card.append(title,detail,actions);list.appendChild(card);
+    });
+    status.textContent=files.length+" file(s) · "+(data.retentionDays||3)+" day retention.";
+  }
+  $("health-log-close").onclick=closeLogView;
+  $("health-log-prev").onclick=()=>{if(selectedLog&&logViewPage?.previousOffset!=null)viewLog(selectedLog,logViewPage.previousOffset);};
+  $("health-log-next").onclick=()=>{if(selectedLog&&logViewPage?.nextOffset!=null)viewLog(selectedLog,logViewPage.nextOffset);};
+  $("health-log-reopen").onclick=()=>{if(selectedLog)viewLog(selectedLog);};
   async function reveal(kind,target){const password=prompt("Enter Health password again:");if(password===null)return;const data=await req("secret-reveal",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({kind,password})});const input=$(target);input.value=data.secret||"";input.dataset.original=input.value;input.type="text";setTimeout(()=>{input.type="password";},30000);}
 
   $("health-login-form").addEventListener("submit",async event=>{event.preventDefault();$("health-login-status").textContent="Checking…";try{await req("login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:$("health-login-password").value})});$("health-login-password").value="";showDashboard();await load(false,true);}catch(error){$("health-login-status").textContent=error.message;}});

@@ -197,6 +197,14 @@ function nmsLocal(PDO $db,string $environment,bool $includeCounts=true):array{
     $mode=(string)($cronState['mode']??'');
     $initializing=in_array($mode,['initial-download','initial-load','recovery-full-load'],true)&&empty($cronState['complete']);
     $hasBaseline=!empty($state['last_full_load']);
+    $index=is_array($cronState['referenceIndex']??null)?$cronState['referenceIndex']:[];
+    if(($index['status']??null)==='ready'){
+        try{
+            $path=ycNotamPreparedIndexPath();$size=is_file($path)&&!is_link($path)?@filesize($path):false;
+            if(!$hasBaseline||$initializing||($index['revision']??null)!==ycNotamDataRevision($state)||$size===false||$size<1||$size>16777216)$index['status']='pending';
+        }catch(Throwable){$index['status']='pending';}
+    }elseif(($index['status']??null)!=='error')$index['status']='pending';
+    $cronState['referenceIndex']=$index;
     $cronStamp=isset($cronState['updatedAt'])?strtotime((string)$cronState['updatedAt']):false;
     $cronAge=$cronStamp===false?null:max(0,time()-$cronStamp);
     if($environment!=='production'||$stateReadError!==null||$rateLimit['error']!==null)$syncHealth='error';
@@ -244,6 +252,46 @@ function networkProbe(bool$force):?array{
 }
 function settings():array{$cfg=loadConfig();$nms=nmsConfig();return['healthPasswordConfigured'=>passwordHashValue()!==''||adminKey()!=='','healthPasswordManagedByEnv'=>(bool)getenv('HEALTH_ADMIN_KEY'),'nms'=>['environment'=>$nms['environment'],'clientId'=>$nms['clientId'],'clientSecretConfigured'=>$nms['clientSecret']!=='','managedByEnv'=>$nms['managedByEnv']],'db'=>['host'=>$cfg['host']??'','port'=>$cfg['port']??3306,'database'=>$cfg['database']??'','user'=>$cfg['user']??'','passwordConfigured'=>trim((string)($cfg['password']??''))!==''],'notamRetentionDays'=>3,'logRetentionDays'=>3];}
 function latestNotams(int$limit):array{$limit=max(1,min(50,$limit));$db=pdo();$stmt=$db->prepare("SELECT nms_id,series,number,year,notam_type,classification,affected_fir,location,icao_location,effective_start,effective_end,effective_end_raw,lower_limit,upper_limit,coordinates_raw,radius_nm,status,last_updated,notam_text,raw_json FROM notams WHERE source='FAA_NMS' AND environment='production' ORDER BY last_updated DESC LIMIT {$limit}");$stmt->execute();$items=[];while($row=$stmt->fetch()){$series=strtoupper(trim((string)$row['series']));$number=strtoupper(trim((string)$row['number']));$ident=($number!==''&&$series!==''&&str_starts_with($number,$series))?$number:$series.$number;$year=trim((string)$row['year']);if($year!==''&&!preg_match('/\/\d{2}$/D',$ident))$ident.='/'.substr($year,-2);$raw=json_decode((string)($row['raw_json']??''),true);$items[]=['parsed'=>['id'=>$row['nms_id'],'ident'=>$ident?:$row['nms_id'],'type'=>$row['notam_type'],'classification'=>$row['classification'],'fir'=>$row['affected_fir'],'location'=>$row['icao_location']?:$row['location'],'effectiveStart'=>$row['effective_start'],'effectiveEnd'=>$row['effective_end_raw']?:$row['effective_end'],'lower'=>$row['lower_limit'],'upper'=>$row['upper_limit'],'coordinates'=>$row['coordinates_raw'],'radiusNm'=>$row['radius_nm'],'status'=>$row['status'],'lastUpdated'=>$row['last_updated'],'text'=>$row['notam_text']],'raw'=>is_array($raw)?$raw:$row['raw_json']];}return$items;}
+// Authenticated, bounded log viewing. Plain files open at the newest chunk.
+function readLogPage(string $type,string $file,?string $offsetRaw): never {
+    $path=ycRuntimeResolveDownload($type,$file);
+    if($path===null)out(404,['ok'=>false,'error'=>'Log file not found.']);
+    $chunk=131072;$gzip=str_ends_with($file,'.gz');$previewLimit=8388608;
+    $offset=null;
+    if($offsetRaw!==null){
+        $parsed=filter_var($offsetRaw,FILTER_VALIDATE_INT,['options'=>['min_range'=>0]]);
+        if($parsed===false)out(400,['ok'=>false,'error'=>'Invalid log offset.']);
+        $offset=$parsed;
+    }
+    if(session_status()===PHP_SESSION_ACTIVE)session_write_close();
+    if($gzip){
+        if(!function_exists('gzopen'))out(503,['ok'=>false,'error'=>'Compressed log preview unavailable. Use Download.']);
+        $offset=$offset??0;if($offset>=$previewLimit)out(400,['ok'=>false,'error'=>'Compressed preview limit reached. Use Download.']);
+        $fh=@gzopen($path,'rb');if(!$fh)out(500,['ok'=>false,'error'=>'Log file could not be opened.']);
+        try{
+            if($offset>0&&gzseek($fh,$offset)!==0)out(416,['ok'=>false,'error'=>'Log offset is no longer available.']);
+            $length=min($chunk,$previewLimit-$offset);
+            $raw=gzread($fh,$length+1);
+            if($raw===false)out(500,['ok'=>false,'error'=>'Log file could not be read.']);
+            $more=strlen($raw)>$length;$text=substr($raw,0,$length);
+        }finally{gzclose($fh);}
+        $next=$offset+strlen($text);
+        out(200,['ok'=>true,'file'=>$file,'text'=>$text,'offset'=>$offset,'endOffset'=>$next,'previousOffset'=>$offset>0?max(0,$offset-$chunk):null,'nextOffset'=>$more&&$next<$previewLimit?$next:null,'size'=>null,'compressed'=>true,'previewLimited'=>$more&&$next>=$previewLimit]);
+    }
+    $fh=@fopen($path,'rb');if(!$fh)out(500,['ok'=>false,'error'=>'Log file could not be opened.']);
+    try{
+        $stat=fstat($fh);if(!is_array($stat))out(500,['ok'=>false,'error'=>'Log size unavailable.']);
+        $size=(int)$stat['size'];$offset=$offset??max(0,$size-$chunk);
+        if($offset>$size)out(416,['ok'=>false,'error'=>'Log rotated or changed. Reopen the file.']);
+        if(fseek($fh,$offset)!==0)out(416,['ok'=>false,'error'=>'Log offset is unavailable.']);
+        $remaining=min($chunk,$size-$offset);
+        $text=$remaining>0?stream_get_contents($fh,$remaining):'';
+        if(!is_string($text))out(500,['ok'=>false,'error'=>'Log file could not be read.']);
+    }finally{fclose($fh);}
+    $next=$offset+strlen($text);
+    out(200,['ok'=>true,'file'=>$file,'text'=>$text,'offset'=>$offset,'endOffset'=>$next,'previousOffset'=>$offset>0?max(0,$offset-$chunk):null,'nextOffset'=>$next<$size&&$next>$offset?$next:null,'size'=>$size,'compressed'=>false,'previewLimited'=>false]);
+}
+
 function streamLogDownload(string$type,string$file):never{
     $path=ycRuntimeResolveDownload($type,$file);if($path===null)out(404,['ok'=>false,'error'=>'Log file not found.']);
     $size=@filesize($path);$fh=@fopen($path,'rb');if(!$fh)out(500,['ok'=>false,'error'=>'Log file could not be opened.']);
@@ -290,9 +338,10 @@ try{
     if($action==='snapshot'){method('GET');$db=pdo();$cfg=nmsConfig();$includeCounts=($_GET['stats']??'0')==='1';$includeDetails=($_GET['details']??'0')==='1';$local=nmsLocal($db,$cfg['environment'],$includeCounts);$apis=['metartaf','notam','navdata','wafs','adsb','health','cron'];$files=[];foreach($apis as$api)$files[$api]=is_file(__DIR__.'/'.$api.'.php');out(200,['ok'=>true,'generatedAt'=>gmdate('c'),'php'=>['version'=>PHP_VERSION],'database'=>databaseInfo($includeDetails),'nms'=>$local,'nmsConfig'=>['environment'=>$cfg['environment'],'credentialsConfigured'=>$cfg['credentialsConfigured'],'managedByEnv'=>$cfg['managedByEnv']],'network'=>networkProbe(($_GET['probe']??'0')==='1'),'apiFiles'=>$files,'jobs'=>jobs($local,$includeDetails),'runtime'=>ycRuntimeRecentDiagnostics(),'settings'=>settings()]);}
     if($action==='notams'){method('GET');out(200,['ok'=>true,'items'=>latestNotams((int)($_GET['limit']??20))]);}
     if($action==='log-files'){method('GET');ycRuntimeCleanup(3);out(200,['ok'=>true,'retentionDays'=>3,'files'=>ycRuntimeLogFiles()]);}
+    if($action==='log-read'){method('GET');ycRateLimit('health-log-read',2.0,12);readLogPage(trim((string)($_GET['type']??'')),trim((string)($_GET['file']??'')),isset($_GET['offset'])?(string)$_GET['offset']:null);}
     if($action==='log-download'){method('GET');streamLogDownload(trim((string)($_GET['type']??'')),trim((string)($_GET['file']??'')));}
     if($action==='settings-save'){method('POST');$body=json_decode((string)file_get_contents('php://input',false,null,0,16385),true);if(!is_array($body))$body=[];out(200,['ok'=>true,'changed'=>saveSettings($body)]);}
     if($action==='secret-reveal'){method('POST');$body=json_decode((string)file_get_contents('php://input',false,null,0,16385),true);if(!is_array($body))$body=[];$kind=trim((string)($body['kind']??''));$secret=revealSecret($kind,(string)($body['password']??''));out(200,['ok'=>true,'kind'=>$kind,'secret'=>$secret,'expiresInSeconds'=>30]);}
     if($action==='nms-delta'){method('POST');out(200,runDeltaCron());}
     out(400,['ok'=>false,'error'=>'Unknown Health action.']);
-}catch(Throwable $e){healthLog('ERROR','Health request failed.',['action'=>$action,'error'=>$e->getMessage()]);error_log('[health] '.$e->getMessage());$message=match($action){'settings-save'=>'Settings could not be saved.','secret-reveal'=>'Secret could not be revealed.','nms-delta'=>'NMS sync could not be started.','log-download'=>'Log file could not be downloaded.',default=>'Health request could not be completed.'};out(500,['ok'=>false,'error'=>$message]);}
+}catch(Throwable $e){healthLog('ERROR','Health request failed.',['action'=>$action,'error'=>$e->getMessage()]);error_log('[health] '.$e->getMessage());$message=match($action){'settings-save'=>'Settings could not be saved.','secret-reveal'=>'Secret could not be revealed.','nms-delta'=>'NMS sync could not be started.','log-download'=>'Log file could not be downloaded.','log-read'=>'Log file could not be read.',default=>'Health request could not be completed.'};out(500,['ok'=>false,'error'=>$message]);}

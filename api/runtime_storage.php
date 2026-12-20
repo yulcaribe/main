@@ -97,6 +97,11 @@ function ycRuntimeWriteJson(string $path,array $value): void {
     $tmp=$path.'.tmp.'.getmypid().'.'.bin2hex(random_bytes(4));if(@file_put_contents($tmp,$json,LOCK_EX)===false)throw new RuntimeException('Runtime state could not be written.');@chmod($tmp,0600);
     if(!@rename($tmp,$path)){@unlink($tmp);throw new RuntimeException('Runtime state could not be committed.');}@chmod($path,0600);
 }
+// Identity of the committed FAA dataset, independent of heartbeat and wall-clock time.
+function ycNotamDataRevision(array $state): string {
+    return hash('sha256',json_encode([$state['last_full_load']??null,$state['last_successful_sync']??null,$state['last_request_id']??null,$state['updated_at']??null],JSON_THROW_ON_ERROR));
+}
+function ycNotamPreparedIndexPath(): string {return ycRuntimeStatePath('notam_reference_index_v2.json');}
 function ycNmsStatePath(string $environment): string {$safe=preg_replace('/[^A-Za-z0-9_.-]+/','_',$environment);return ycRuntimeStatePath('cron_state_'.$safe.'.json');}
 function ycLegacyNmsIssues(array $state): array {
     $at=trim((string)($state['updatedAt']??''));$ts=$at!==''?strtotime($at):false;if($ts===false||$ts<time()-3*86400)return[];$at=gmdate('Y-m-d\TH:i:s\Z',$ts);$items=[];
@@ -191,7 +196,7 @@ function ycRuntimeObserve(string $service): void {
     $active=true;$started=microtime(true);$path=null;$configured=false;
     $known=match($service){
         'notam'=>['list','detail','filters','map','health'],
-        'health'=>['snapshot','session','login','logout','notams','log-files','log-download','settings-save','secret-reveal','nms-delta'],
+        'health'=>['snapshot','session','login','logout','notams','log-files','log-read','log-download','settings-save','secret-reveal','nms-delta'],
         'navdata'=>['health','airports','points','routes','airspaces','search'],
         'wafs'=>['status','health','tile','image'],
         'adsb'=>['status','area','icao'],

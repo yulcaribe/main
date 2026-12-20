@@ -499,6 +499,7 @@ function referenceScope(array $row): ?array {
 }
 
 function unresolvedReference(array &$result,array $row,?string $target,string $reason): void {
+    if(isset($result['timeline']))$result['timeline'][(string)$row['nms_id']][6]=$reason;
     $d=&$result['diagnostics'];$d['unresolved']++;$d['reasons'][$reason]=($d['reasons'][$reason]??0)+1;
     if (count($d['items'])<20) $d['items'][]=['nmsId'=>(string)($row['nms_id']??''),'ident'=>ident($row),'reference'=>$target,'reason'=>$reason];
 }
@@ -526,21 +527,24 @@ function compactReferenceRow(array $row): array {
     return array_intersect_key($row,['nms_id'=>true,'series'=>true,'number'=>true,'year'=>true,'notam_type'=>true,'effective_start'=>true,'last_updated'=>true]);
 }
 
-function resolveNotamReferences(PDO $pdo,iterable $events,string $environment,DateTimeImmutable $at): array {
+function resolveNotamReferences(PDO $pdo,iterable $events,string $environment,DateTimeImmutable $at,bool $prepareAll=false): array {
     $result=['replacement'=>[],'cancellation'=>[],'byEvent'=>[],'diagnostics'=>['total'=>0,'resolved'=>0,'unresolved'=>0,'reasons'=>[],'items'=>[]]];
+    if($prepareAll)$result['timeline']=[];
     $groups=[];
     foreach ($events as $row) {
         $type=strtoupper((string)($row['notam_type']??''));
         if (!in_array($type,['R','C'],true)) continue;
         $effective=$row['effective_start']??$row['last_updated']??null;
         $stamp=is_string($effective)?strtotime($effective.' UTC'):false;
-        if ($stamp!==false && $stamp>$at->getTimestamp()) continue;
+        if (!$prepareAll && $stamp!==false && $stamp>$at->getTimestamp()) continue;
         $result['diagnostics']['total']++;
         $target=$type==='R'?replacementTargetKey($row):cancellationTargetKey($row);
+        if($prepareAll)$result['timeline'][(string)$row['nms_id']]=[(string)$row['nms_id'],ident($row),$type,$stamp===false?null:$stamp,null,$target,null,null,$effective];
         if ($target===null || !preg_match('/^([A-Z])([0-9]{4})\/([0-9]{2})$/D',$target,$m)) { unresolvedReference($result,$row,$target,'unsupported_reference');continue; }
         if ($stamp===false || (isset($row['environment']) && $row['environment']!==$environment)) { unresolvedReference($result,$row,$target,'event_scope_invalid');continue; }
         $issued=notamIssued($row);
-        if ($issued===null || $issued>$at->getTimestamp()) { unresolvedReference($result,$row,$target,'chronology_invalid');continue; }
+        if($prepareAll)$result['timeline'][(string)$row['nms_id']][4]=$issued;
+        if ($issued===null || (!$prepareAll && $issued>$at->getTimestamp())) { unresolvedReference($result,$row,$target,'chronology_invalid');continue; }
         $scope=referenceScope($row);
         if ($scope===null) { unresolvedReference($result,$row,$target,'publisher_or_scope_unverified');continue; }
         $key=json_encode([$scope['account'],$scope['fir'],$scope['reference_location'],$target],JSON_THROW_ON_ERROR);
@@ -579,8 +583,11 @@ function resolveNotamReferences(PDO $pdo,iterable $events,string $environment,Da
             if ($reason!==null) { unresolvedReference($result,$event,$target,$reason);continue; }
             $id=(string)$matches[0]['row']['nms_id'];$prefix=$entry['prefix'];
             $meta=[$prefix.'Id'=>(string)$event['nms_id'],$prefix.'Ident'=>ident($event),'effectiveStart'=>$event['effective_start']??$event['last_updated']??null];
-            $result[$prefix][$id]??=$meta;
-            $result['byEvent'][(string)$event['nms_id']]=['id'=>$id,'ident'=>$target];
+            if($prepareAll)$result['timeline'][(string)$event['nms_id']][7]=$id;
+            else{
+                $result[$prefix][$id]??=$meta;
+                $result['byEvent'][(string)$event['nms_id']]=['id'=>$id,'ident'=>$target];
+            }
             $result['diagnostics']['resolved']++;
         }
     }
@@ -648,7 +655,7 @@ function addExact(array &$where, array &$params, string $column, string $key, st
 
 // List-only synchronization metadata and reusable verified references.
 function listSyncInfo(PDO $pdo): array {
-    $stmt=$pdo->query("SELECT last_full_load,last_successful_sync,last_error,updated_at FROM notam_sync_state WHERE source='FAA_NMS' AND environment='production' LIMIT 1");
+    $stmt=$pdo->query("SELECT last_full_load,last_successful_sync,last_request_id,last_error,updated_at FROM notam_sync_state WHERE source='FAA_NMS' AND environment='production' LIMIT 1");
     $state=$stmt->fetch(PDO::FETCH_ASSOC)?:[];
     $cron=ycReadNmsState('production')??[];
     $baseline=$state['last_full_load']??null;$last=$state['last_successful_sync']??null;
@@ -670,35 +677,74 @@ function listSyncInfo(PDO $pdo): array {
     elseif(($cron['ok']??null)!==true&&empty($cron['rateLimitedLocally']))$status='unknown';
     else $status='ready';
     return ['status'=>$status,'ready'=>$status==='ready','baselineUtc'=>$baseline,'lastSuccessfulSyncUtc'=>$last,'ageSeconds'=>$age,
-        'revision'=>hash('sha256',json_encode([$baseline,$last,$state['updated_at']??null,$cron['updatedAt']??null],JSON_THROW_ON_ERROR))];
+        'loading'=>$loading,'cronKnown'=>!empty($cron['updatedAt']),'revision'=>ycNotamDataRevision($state)];
+}
+function notamTiming(string $name,float $start): void {
+    if(PHP_SAPI!=='cli')header('Server-Timing: '.$name.';dur='.number_format((microtime(true)-$start)*1000,2,'.',''),false);
+}
+// Run only under the existing cron lock, after the FAA transaction and retention cleanup.
+function notamBuildPreparedIndex(PDO $pdo): array {
+    $started=microtime(true);
+    if($pdo->inTransaction())throw new RuntimeException('Reference index requires a committed dataset.');
+    listReadSnapshot($pdo);
+    try{
+        $state=$pdo->query("SELECT last_full_load,last_successful_sync,last_request_id,last_error,updated_at FROM notam_sync_state WHERE source='FAA_NMS' AND environment='production' LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        if(!is_array($state)||empty($state['last_full_load'])||empty($state['last_successful_sync']))throw new RuntimeException('NOTAM baseline is not available.');
+        $revision=ycNotamDataRevision($state);
+        $sql="SELECT nms_id,series,number,year,notam_type,notam_text,raw_json,effective_start,last_updated,account_id,affected_fir,location,icao_location FROM notams WHERE source='FAA_NMS' AND environment='production' AND UPPER(COALESCE(notam_type,'')) IN ('R','C') AND COALESCE(effective_start,last_updated) IS NOT NULL ORDER BY COALESCE(effective_start,last_updated),nms_id";
+        $result=resolveNotamReferences($pdo,referenceRows($pdo,$sql,[]),'production',new DateTimeImmutable('now',new DateTimeZone('UTC')),true);
+        $events=array_values($result['timeline']);unset($result);
+        $builtAt=gmdate('c');
+        $value=['version'=>2,'revision'=>$revision,'builtAt'=>$builtAt,'eventCount'=>count($events),'events'=>$events];
+        $encoded=json_encode($value,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE);
+        if(strlen($encoded)>16777216)throw new RuntimeException('Prepared reference index exceeds the safe size limit.');
+        unset($encoded);
+        $pdo->commit();
+        ycRuntimeWriteJson(ycNotamPreparedIndexPath(),$value);
+        return ['status'=>'ready','builtAt'=>$builtAt,'revision'=>$revision,'events'=>count($events),'durationMs'=>round((microtime(true)-$started)*1000,1)];
+    }catch(Throwable $e){if($pdo->inTransaction())$pdo->rollBack();throw $e;}
+}
+// No raw XML/JSON, candidate SQL, or publisher matching runs in an HTTP request.
+// Each saved event carries its effective and issued timestamps for arbitrary UTC queries.
+function notamProjectPreparedIndex(array $events,int $when): array {
+    $bundle=['replacement'=>[],'cancellation'=>[],'diagnostics'=>['total'=>0,'resolved'=>0,'unresolved'=>0,'reasons'=>[],'items'=>[]]];
+    foreach($events as $event){
+        if(!is_array($event)||count($event)!==9||!is_string($event[0]??null)||!is_string($event[1]??null)||!in_array($event[2]??null,['R','C'],true))throw new RuntimeException('Invalid prepared reference event.');
+        [$eventId,$ident,$type,$effective,$issued,$target,$reason,$targetId,$effectiveText]=$event;
+        if($effective!==null&&!is_int($effective))throw new RuntimeException('Invalid prepared reference time.');
+        if($issued!==null&&!is_int($issued))throw new RuntimeException('Invalid prepared issuance time.');
+        if($effective!==null&&$effective>$when)continue;
+        $d=&$bundle['diagnostics'];$d['total']++;
+        if(!in_array($reason,['unsupported_reference','event_scope_invalid'],true)&&($issued===null||$issued>$when))$reason='chronology_invalid';
+        if($reason!==null){
+            if(!is_string($reason))throw new RuntimeException('Invalid prepared reference reason.');
+            $d['unresolved']++;$d['reasons'][$reason]=($d['reasons'][$reason]??0)+1;
+            if(count($d['items'])<20)$d['items'][]=['nmsId'=>$eventId,'ident'=>$ident,'reference'=>$target,'reason'=>$reason];
+            continue;
+        }
+        if($effective===null||!is_string($targetId)||$targetId===''||$targetId===$eventId)throw new RuntimeException('Invalid verified reference target.');
+        $prefix=$type==='R'?'replacement':'cancellation';
+        $bundle[$prefix][$targetId]??=[$prefix.'Id'=>$eventId,$prefix.'Ident'=>$ident,'effectiveStart'=>$effectiveText];
+        $d['resolved']++;
+    }
+    unset($d);
+    return $bundle;
 }
 function listReferenceBundle(PDO $pdo,DateTimeImmutable $at,array $sync): array {
-    $when=$at->getTimestamp();$cacheable=($sync['ready']??false)===true&&abs(time()-$when)<=900;$path=null;
-    if($cacheable){
-        try{
-            $path=ycRuntimeStatePath('notam_list_reference_v1.json');
-            $cached=ycRuntimeReadJson($path,16777216);
-            if(is_array($cached)&&($cached['revision']??null)===$sync['revision']&&is_int($cached['from']??null)&&is_int($cached['until']??null)
-                &&$when>=$cached['from']&&$when<$cached['until']&&is_array($cached['bundle']['replacement']??null)
-                &&is_array($cached['bundle']['cancellation']??null)&&is_array($cached['bundle']['diagnostics']??null))return $cached['bundle'];
-        }catch(Throwable){$path=null;}
+    $started=microtime(true);$cached=null;
+    // During full recovery the dataset may be modified before its final cursor advances.
+    // A mismatched or missing index is never used to label NOTAMs as valid.
+    if(!empty($sync['baselineUtc'])&&!empty($sync['cronKnown'])&&empty($sync['loading'])){
+        try{$cached=ycRuntimeReadJson(ycNotamPreparedIndexPath(),16777216);}catch(Throwable){}
     }
-    $bundle=referenceBundle($pdo,$at);
-    if($cacheable&&$path!==null){
-        try{
-            // Never reuse across a new effective event or an uncertain issuance boundary.
-            $until=$when+300;
-            if(!empty($bundle['diagnostics']['reasons']['chronology_invalid']))$until=$when+1;
-            else{
-                $next=$pdo->prepare("SELECT MIN(COALESCE(effective_start,last_updated)) FROM notams WHERE source='FAA_NMS' AND environment='production' AND notam_type IN ('R','C') AND COALESCE(effective_start,last_updated)>:at");
-                $next->execute(['at'=>$at->format('Y-m-d H:i:s')]);$boundary=$next->fetchColumn();
-                if(is_string($boundary)&&($ts=strtotime($boundary.' UTC'))!==false)$until=min($until,$ts);
-            }
-            $value=['revision'=>$sync['revision'],'from'=>$when,'until'=>$until,'bundle'=>['replacement'=>$bundle['replacement'],'cancellation'=>$bundle['cancellation'],'diagnostics'=>$bundle['diagnostics']]];
-            $encoded=json_encode($value,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE);
-            if(strlen($encoded)<16777216)ycRuntimeWriteJson($path,$value);
-        }catch(Throwable){}
+    if(!is_array($cached)||($cached['version']??null)!==2||($cached['revision']??null)!==$sync['revision']||!is_array($cached['events']??null)||!array_is_list($cached['events'])||($cached['eventCount']??null)!==count($cached['events'])){
+        notamTiming('reference_index',$started);
+        header('Retry-After: 30');
+        out(503,['ok'=>false,'referenceIndex'=>'pending','error'=>'NOTAM referans indeksi güncelleniyor. Biraz sonra tekrar deneyin.']);
     }
+    try{$bundle=notamProjectPreparedIndex($cached['events'],$at->getTimestamp());}
+    catch(Throwable $e){error_log('[notam-index] '.$e->getMessage());header('Retry-After: 30');out(503,['ok'=>false,'referenceIndex'=>'invalid','error'=>'NOTAM referans indeksi doğrulanamadı. Biraz sonra tekrar deneyin.']);}
+    notamTiming('reference_index',$started);
     return $bundle;
 }
 function listReferenceSummary(array $bundle):array{$summary=$bundle['diagnostics'];unset($summary['items']);return ['scope'=>'dataset']+$summary;}
@@ -776,7 +822,7 @@ function listAction(PDO $pdo): never {
     }
 
     $whereSql = implode(' AND ', $where);
-    $total=null;
+    $queryStarted=microtime(true);$total=null;
     if(!$compact){$count=$pdo->prepare('SELECT COUNT(*) FROM notams n WHERE '.$whereSql);$count->execute($params);$total=(int)$count->fetchColumn();$page=min($page,max(1,(int)ceil($total/$limit)));}
     $offset = ($page - 1) * $limit;
     $order = match ((string)($_GET['sort'] ?? 'updated_desc')) {'start_asc' => 'n.effective_start ASC,n.nms_id ASC','start_desc' => 'n.effective_start DESC,n.nms_id DESC','ident' => 'n.series,n.number,n.year,n.nms_id',default => 'n.last_updated DESC,n.nms_id DESC'};
@@ -790,6 +836,7 @@ function listAction(PDO $pdo): never {
         $id=(string)$row['nms_id'];if(isset($replacements[$id])) $entry['replacedBy']=$replacements[$id];if(isset($cancellations[$id])) $entry['cancelledBy']=$cancellations[$id];$items[] = $entry;
     }
     $pages=$total===null?null:($total>0?(int)ceil($total/$limit):0);
+    notamTiming('query_and_results',$queryStarted);
     out(200, ['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','state'=>$state,'atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'dataStatus'=>$sync,'referenceResolution'=>$referenceSummary,'items'=>$items,'paging'=>['page'=>$page,'limit'=>$limit,'returned'=>count($items),'total'=>$total,'pages'=>$pages,'hasPrevious'=>$page>1,'hasNext'=>$compact?$hasNext:$page<$pages]]);
 }
 
@@ -923,17 +970,18 @@ function geometryInView(array $geometry,float$west,float$south,float$east,float$
 
 function mapAction(PDO $pdo): never {
     foreach (['west','south','east','north'] as $key) if (!is_numeric($_GET[$key] ?? null)) out(400,['ok'=>false,'error'=>'bbox gerekli.']);
-    $zoom=(int)boundedNumber('z',0,24,5);$west=normalizeLon(boundedNumber('west',-1080,1080)); $east=normalizeLon(boundedNumber('east',-1080,1080));$south=max(-85.0,min(85.0,boundedNumber('south',-90,90))); $north=max(-85.0,min(85.0,boundedNumber('north',-90,90)));if($south>$north)[$south,$north]=[$north,$south];$at=utc($_GET['at'] ?? '');$coverage=coverageInfo($pdo,$at);
-    if($zoom<4) out(200,['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','atUtc'=>$at->format('c'),'coverage'=>$coverage,'data'=>['type'=>'FeatureCollection','features'=>[]],'counts'=>['notam'=>0],'truncated'=>false,'schedule'=>['outside'=>0,'unknown'=>0]]);
-    header('Cache-Control: private, max-age=60, stale-while-revalidate=120');
-    $time=$at->format('Y-m-d H:i:s');$features=[];$seenIds=[];$seenFeatures=[];$truncated=false;$replacementIndex=replacementIndex($pdo,$at);$cancellationIndex=cancellationIndex($pdo,$at);$mapStats=['outsideSchedule'=>0,'scheduleUnknown'=>0,'replaced'=>count($replacementIndex),'cancelled'=>count($cancellationIndex)];
+    $zoom=(int)boundedNumber('z',0,24,5);$west=normalizeLon(boundedNumber('west',-1080,1080)); $east=normalizeLon(boundedNumber('east',-1080,1080));$south=max(-85.0,min(85.0,boundedNumber('south',-90,90))); $north=max(-85.0,min(85.0,boundedNumber('north',-90,90)));if($south>$north)[$south,$north]=[$north,$south];$at=utc($_GET['at'] ?? '');
+    if($zoom<4) out(200,['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'data'=>['type'=>'FeatureCollection','features'=>[]],'counts'=>['notam'=>0],'truncated'=>false,'schedule'=>['outside'=>0,'unknown'=>0]]);
+    listReadSnapshot($pdo);$sync=listSyncInfo($pdo);$coverage=coverageInfo($pdo,$at);
+    header('Cache-Control: private, max-age=60');
+    $time=$at->format('Y-m-d H:i:s');$features=[];$seenIds=[];$seenFeatures=[];$truncated=false;$bundle=listReferenceBundle($pdo,$at,$sync);$replacementIndex=$bundle['replacement'];$cancellationIndex=$bundle['cancellation'];$mapStats=['outsideSchedule'=>0,'scheduleUnknown'=>0,'replaced'=>count($replacementIndex),'cancelled'=>count($cancellationIndex)];
     $params=['at_start'=>$time,'at_end'=>$time];$bbox=bboxSql($west,$south,$east,$north,$params);$sql='SELECT '.columns(true,true).",'faa-geometry' AS geometry_source FROM notams n WHERE ".validWhere()." AND n.geometry IS NOT NULL AND $bbox ORDER BY n.effective_start DESC LIMIT 5000";$stmt=$pdo->prepare($sql); $stmt->execute($params);while($row=$stmt->fetch()) addFeature($row,$features,$seenIds,$seenFeatures,$at,$replacementIndex,$cancellationIndex,$mapStats);if($stmt->rowCount()>=5000)$truncated=true;
     try {$ids=geometryDiagnosticIds('resolvedFallbackItems');if($ids){$holders=[];$qp=['at_start'=>$time,'at_end'=>$time];foreach(array_slice($ids,0,200)as$i=>$id){$key='gid'.$i;$holders[]=':'.$key;$qp[$key]=$id;}$q=$pdo->prepare('SELECT '.columns(true,false).',n.raw_json FROM notams n WHERE '.validWhere().' AND n.geometry IS NULL AND n.nms_id IN ('.implode(',',$holders).')');$q->execute($qp);while($row=$q->fetch()){$explicit=explicitGeometry($row);if($explicit===null||!geometryInView($explicit['geometry'],$west,$south,$east,$north))continue;$row['geometry']=$explicit['geometry'];$row['geometry_source']=$explicit['source'];addFeature($row,$features,$seenIds,$seenFeatures,$at,$replacementIndex,$cancellationIndex,$mapStats);}}}catch(Throwable$e){error_log('[notam-map-explicit] '.$e->getMessage());}
     try {$ids=geometryDiagnosticIds('resolvedReferenceItems');if($ids){$holders=[];$qp=['at_start'=>$time,'at_end'=>$time];foreach(array_slice($ids,0,200)as$i=>$id){$key='rid'.$i;$holders[]=':'.$key;$qp[$key]=$id;}$q=$pdo->prepare('SELECT '.columns(true,false).',n.raw_json FROM notams n WHERE '.validWhere().' AND n.geometry IS NULL AND n.nms_id IN ('.implode(',',$holders).')');$q->execute($qp);while($row=$q->fetch()){$geometry=referencedFdcGeometry($pdo,$row,'production',$at);if($geometry===null||!geometryInView($geometry,$west,$south,$east,$north))continue;$row['geometry']=$geometry;$row['geometry_source']='referenced-notam';addFeature($row,$features,$seenIds,$seenFeatures,$at,$replacementIndex,$cancellationIndex,$mapStats);}}}catch(Throwable$e){error_log('[notam-map-reference] '.$e->getMessage());}
     try {$lonWhere=$west<=$east ? 'lon BETWEEN :west AND :east' : '(lon>=:west OR lon<=:east)';$ap=$pdo->prepare("SELECT ident,lat,lon FROM nav_points WHERE kind='airport' AND lat BETWEEN :south AND :north AND $lonWhere LIMIT 2500");$ap->execute(['south'=>$south,'north'=>$north,'west'=>$west,'east'=>$east]);$airports=[];while($r=$ap->fetch()){$id=strtoupper(trim((string)$r['ident']));if($id!=='')$airports[$id]=['lon'=>(float)$r['lon'],'lat'=>(float)$r['lat']];}if($airports){foreach(array_chunk(array_keys($airports),400) as$chunk){$marks=implode(',',array_fill(0,count($chunk),'?'));$q=$pdo->prepare('SELECT '.columns(true,false).' FROM notams n WHERE '.str_replace([':at_start',':at_end'],['?','?'],validWhere())." AND n.geometry IS NULL AND (UPPER(COALESCE(n.icao_location,'')) IN ($marks) OR UPPER(COALESCE(n.location,'')) IN ($marks)) ORDER BY n.effective_start DESC LIMIT 5000");$values=[$time,$time,...$chunk,...$chunk]; $q->execute($values);while($row=$q->fetch()){$anchor=strtoupper(trim((string)($row['icao_location'] ?: $row['location']))); $point=$airports[$anchor] ?? null; if(!$point)continue;$row['geometry']=['type'=>'Point','coordinates'=>[$point['lon'],$point['lat']]]; $row['geometry_source']='airport-location';addFeature($row,$features,$seenIds,$seenFeatures,$at,$replacementIndex,$cancellationIndex,$mapStats);}}}} catch(Throwable $e){ error_log('[notam-map-airport] '.$e->getMessage()); }
     try {$coordToken="REGEXP_SUBSTR(UPPER(COALESCE(n.coordinates_raw,'')),'([0-9]{6}[NS][0-9]{7}[EW]|[0-9]{4}[NS][0-9]{5}[EW])')";$lonWhere=$west<=$east ? 'q.lon BETWEEN :west AND :east' : '(q.lon>=:west OR q.lon<=:east)';$sql='SELECT q.* FROM (SELECT p.*,CASE WHEN LENGTH(p.coord_token)=11 THEN (CAST(SUBSTRING(p.coord_token,1,2) AS DECIMAL(10,6))+CAST(SUBSTRING(p.coord_token,3,2) AS DECIMAL(10,6))/60)*IF(SUBSTRING(p.coord_token,5,1)=\'S\',-1,1) WHEN LENGTH(p.coord_token)=15 THEN (CAST(SUBSTRING(p.coord_token,1,2) AS DECIMAL(10,6))+CAST(SUBSTRING(p.coord_token,3,2) AS DECIMAL(10,6))/60+CAST(SUBSTRING(p.coord_token,5,2) AS DECIMAL(10,6))/3600)*IF(SUBSTRING(p.coord_token,7,1)=\'S\',-1,1) END lat,CASE WHEN LENGTH(p.coord_token)=11 THEN (CAST(SUBSTRING(p.coord_token,6,3) AS DECIMAL(10,6))+CAST(SUBSTRING(p.coord_token,9,2) AS DECIMAL(10,6))/60)*IF(SUBSTRING(p.coord_token,11,1)=\'W\',-1,1) WHEN LENGTH(p.coord_token)=15 THEN (CAST(SUBSTRING(p.coord_token,8,3) AS DECIMAL(10,6))+CAST(SUBSTRING(p.coord_token,11,2) AS DECIMAL(10,6))/60+CAST(SUBSTRING(p.coord_token,13,2) AS DECIMAL(10,6))/3600)*IF(SUBSTRING(p.coord_token,15,1)=\'W\',-1,1) END lon FROM (SELECT '.columns(true,false).','.$coordToken.' coord_token FROM notams n WHERE '.validWhere().' AND n.geometry IS NULL) p WHERE p.coord_token IS NOT NULL AND p.coord_token<>\'\') q WHERE q.lat BETWEEN :south AND :north AND '.$lonWhere.' ORDER BY q.effective_start DESC LIMIT 5000';$q=$pdo->prepare($sql);$q->execute(['at_start'=>$time,'at_end'=>$time,'south'=>$south,'north'=>$north,'west'=>$west,'east'=>$east]);while($row=$q->fetch()){$row['geometry']=['type'=>'Point','coordinates'=>[(float)$row['lon'],(float)$row['lat']]];$row['geometry_source']='qline-coordinate';addFeature($row,$features,$seenIds,$seenFeatures,$at,$replacementIndex,$cancellationIndex,$mapStats);}} catch(Throwable $e){ error_log('[notam-map-qline] '.$e->getMessage()); }
     if(count($features)>=5000)$truncated=true;
-    out(200,['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','atUtc'=>$at->format('c'),'coverage'=>$coverage,'referenceResolution'=>referenceSummary($pdo,$at),'data'=>['type'=>'FeatureCollection','features'=>$features],'counts'=>['notam'=>count($features)],'total'=>count($features),'truncated'=>$truncated,'schedule'=>['outside'=>$mapStats['outsideSchedule'],'unknown'=>$mapStats['scheduleUnknown']],'temporal'=>['replaced'=>$mapStats['replaced'],'cancelled'=>$mapStats['cancelled']]]);
+    out(200,['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','atUtc'=>$at->format('c'),'coverage'=>$coverage,'referenceResolution'=>listReferenceSummary($bundle),'data'=>['type'=>'FeatureCollection','features'=>$features],'counts'=>['notam'=>count($features)],'total'=>count($features),'truncated'=>$truncated,'schedule'=>['outside'=>$mapStats['outsideSchedule'],'unknown'=>$mapStats['scheduleUnknown']],'temporal'=>['replaced'=>$mapStats['replaced'],'cancelled'=>$mapStats['cancelled']]]);
 }
 
 if (PHP_SAPI !== 'cli') {

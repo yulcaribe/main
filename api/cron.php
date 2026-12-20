@@ -1054,6 +1054,7 @@ function nmsStateIssues(array $state): array {
     if($geometry>0){$ids=[];foreach((array)($state['geometryIssues']??[])as$item){if(!is_array($item))continue;$id=trim((string)($item['ident']??$item['nmsId']??''));if($id!==''&&count($ids)<10)$ids[]=$id;}$issues[]=['type'=>'geometry','severity'=>'warning','summary'=>$geometry.' geometry warning(s) in the cron run.','details'=>['count'=>$geometry,'ids'=>$ids]];}
     $diagError=trim((string)($state['geometryDiagnostics']['error']??''));
     if($diagError!=='')$issues[]=['type'=>'geometry-diagnostics','severity'=>'warning','summary'=>$diagError,'details'=>[]];
+    if(($state['referenceIndex']['status']??null)==='error'&&!empty($state['referenceIndex']['error']))$issues[]=['type'=>'reference-index','severity'=>'error','summary'=>$state['referenceIndex']['error'],'details'=>[]];
     foreach($issues as&$issue){$issue['firstAt']=$now;$issue['lastAt']=$now;$issue['occurrences']=1;$issue['lastRunId']=$state['runId']??null;$basis=[$issue['type'],$issue['summary'],$issue['details']];$issue['fingerprint']=hash('sha256',json_encode($basis,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)?:serialize($basis));}unset($issue);
     return$issues;
 }
@@ -1073,6 +1074,7 @@ function nmsCronWriteState(string $environment,array $state): void {
     $state['updatedAt']=gmdate('Y-m-d\TH:i:s\Z');
     if(!isset($state['requestId'])&&isset($GLOBALS['nmsRequestId']))$state['requestId']=$GLOBALS['nmsRequestId'];
     $state['recentIssues']=nmsMergeRecentIssues(is_array($old)?(array)($old['recentIssues']??[]):[],nmsStateIssues($state));
+    if(!isset($state['referenceIndex'])&&is_array($old['referenceIndex']??null))$state['referenceIndex']=$old['referenceIndex'];
     ycRuntimeWriteJson($path,$state);
 }
 function nmsCronResultSummary(array$result):array{
@@ -1169,10 +1171,16 @@ try{
     if($ok&&(!array_key_exists('complete',$result)||$result['complete']===true)){
         try{$result['retentionCleanup']=nmsCleanupOldNotams($pdo,$environment,3,false);}catch(Throwable $e){$final['maintenanceWarning']='NOTAM retention cleanup failed: '.nmsSafeError($e->getMessage());}
     }
-    nmsCronWriteState($environment,$final);
+    // Build the reference timeline once per committed sync, before announcing completion.
     if($ok&&(!array_key_exists('complete',$result)||$result['complete']===true)){
-        try{$syncInfo=listSyncInfo($pdo);if($syncInfo['ready'])listReferenceBundle($pdo,new DateTimeImmutable(gmdate('Y-m-d H:i:00'),new DateTimeZone('UTC')),$syncInfo);}catch(Throwable){}
+        try{$final['referenceIndex']=notamBuildPreparedIndex($pdo);}
+        catch(Throwable $e){
+            $message=nmsSafeError($e->getMessage());
+            $final['referenceIndex']=['status'=>'error','attemptedAt'=>gmdate('c'),'error'=>$message];
+            try{nmsCronLog('WARNING: NOTAM reference index: '.$message);}catch(Throwable){error_log('[notam-index] '.$message);}
+        }
     }
+    nmsCronWriteState($environment,$final);
     nmsCronLog('Result: '.json_encode(nmsCronResultSummary($result),JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE));
     exit($ok||$waiting?0:1);
 }catch(Throwable $e){
