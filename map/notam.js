@@ -18,6 +18,9 @@
       let active = false;
       let controller = null;
       let requestSeq = 0;
+      let retryTimer = null, retryAt = 0, retries = 0;
+      let displayed = false, shownPopup = null;
+      const MAX_AUTO_RETRIES = 6;
       const toggle = document.querySelector('[data-nav-layer="notam"]');
       const enabled = () => active && Boolean(toggle?.checked);
       const note = () => document.getElementById("notam-time-status");
@@ -79,7 +82,7 @@
         const ids = ["nav-notam-fill","nav-notam-line","nav-notam-approx-line","nav-notam-circle","nav-notam-label"];
         const tolerance = matchMedia("(pointer: coarse)").matches ? 18 : 10;
         function pick(point) {
-          if(!enabled()) return null;
+          if(!enabled() || !displayed) return null;
           const area=[[point.x-tolerance,point.y-tolerance],[point.x+tolerance,point.y+tolerance]];
           return map.queryRenderedFeatures(area,{layers:ids.filter(id=>map.getLayer(id))})[0] || null;
         }
@@ -107,17 +110,28 @@
         rows+=infoRow("Type",p.semantic_class||p.category);
         rows+=infoRow("Map source",p.geometry_accuracy||p.geometry_source);
         const html=`<div class="popup-grid">${rows}</div><div class="notam-text" data-notam-detail>Loading NOTAM text…</div>`;
+        shownPopup?.remove();
+        const viewSeq=requestSeq;
         const pop=popup(lngLat,p.ident||"NOTAM","FAA.GOV NOTAM SERVICE",html,{maxWidth:"420px",raw:true});
+        shownPopup=pop;
         if(!p.nms_id)return;
         try{
           const q=new URLSearchParams({action:"detail",id:String(p.nms_id),at:getTimeIso()});
           const r=await fetch(`${api.notam}?${q}`,{cache:"no-store"});
           const d=await r.json().catch(()=>null);
+          if(viewSeq!==requestSeq||!enabled()||!displayed||shownPopup!==pop)return;
+          if(isIndexPending(r,d)){
+            const seq=cancelLoad();
+            clearDisplayed();
+            waitForIndex(r,seq);
+            return;
+          }
           const target=pop?.getElement()?.querySelector("[data-notam-detail]");
           if(!target)return;
           if(!r.ok||!d?.ok||!d?.notam){target.textContent="NOTAM text could not be loaded.";return;}
           target.textContent=d.notam.text||"NOTAM text is unavailable.";
         }catch{
+          if(viewSeq!==requestSeq||shownPopup!==pop)return;
           const target=pop?.getElement()?.querySelector("[data-notam-detail]");
           if(target)target.textContent="NOTAM text could not be loaded.";
         }
@@ -125,8 +139,12 @@
 
       function renderCoverage(payload) {
         const unresolved = Number(payload?.referenceResolution?.unresolved) || 0;
-        const note = (message) => setNote(message + (unresolved > 0
-          ? ` ${unresolved} unresolved cancellation/replacement references across the dataset; related NOTAMs may still appear.` : ""));
+        const sync=payload?.dataStatus;
+        const freshness=sync&&sync.ready!==true
+          ? " Dataset not confirmed current ("+String(sync.status||"unknown")+")."+(sync.lastSuccessfulSyncUtc?" Last successful FAA update: "+sync.lastSuccessfulSyncUtc+" UTC.":"")
+          : "";
+        const note = (message) => setNote(message + freshness + (unresolved > 0
+          ? " "+unresolved+" unresolved cancellation/replacement references across the dataset; related NOTAMs may still appear." : ""));
         const selected = payload?.atUtc
           ? String(payload.atUtc).slice(0,16).replace("T"," ") + "Z"
           : selectedLabel();
@@ -151,48 +169,114 @@
         note(`${selected} · valid and schedule-active NOTAM geometries.`);
       }
 
-      async function load(){
-        if(!enabled()){
-          controller?.abort();
+      function cancelLoad(){
+        ++requestSeq;
+        if(retryTimer!==null){clearTimeout(retryTimer);retryTimer=null;}
+        controller?.abort();controller=null;
+        return requestSeq;
+      }
+      function clearDisplayed(){
+        if(displayed)map.getSource(SOURCE)?.setData({type:"FeatureCollection",features:[]});
+        displayed=false;
+        shownPopup?.remove();shownPopup=null;
+        map.getCanvas().style.cursor="";
+      }
+      function isIndexPending(response,payload){
+        return response.status===503&&payload?.referenceIndex==="pending";
+      }
+      function retryDelay(response){
+        const value=String(response.headers?.get("Retry-After")||"").trim();
+        let delay=30000;
+        if(/^\d+$/.test(value))delay=Math.max(30000,Number(value)*1000);
+        else if(value){const date=Date.parse(value);if(Number.isFinite(date))delay=Math.max(30000,date-Date.now());}
+        return Math.max(delay,Math.min(60000,30000+15000*retries));
+      }
+      function queueRetry(seq){
+        if(seq!==requestSeq||!enabled()||map.getZoom()<5)return;
+        const delay=Math.max(0,retryAt-Date.now());
+        if(retries>=MAX_AUTO_RETRIES||!Number.isFinite(delay)||delay>300000){
           setLoading(false);
-          map.getSource(SOURCE)?.setData({type:"FeatureCollection",features:[]});
+          setStatus("NOTAM UNAVAILABLE",true);
+          setNote("Reference index is still unavailable. Automatic retry paused. Move the map or select NOTAM again after the index is ready.");
+          return;
+        }
+        setStatus("NOTAM UPDATING");
+        setLoading(true);
+        setNote("NOTAM reference index is being updated. Geometry hidden until verified. Retrying in "+Math.ceil(delay/1000)+"s.");
+        retryTimer=setTimeout(()=>{
+          retryTimer=null;
+          if(seq!==requestSeq||!enabled()||map.getZoom()<5)return;
+          retries++;
+          void load(true);
+        },delay);
+      }
+      function waitForIndex(response,seq){
+        clearDisplayed();
+        retryAt=Date.now()+retryDelay(response);
+        queueRetry(seq);
+      }
+
+      async function load(automatic=false){
+        const seq=cancelLoad();
+        if(!enabled()){
+          clearDisplayed();
+          setLoading(false);
           return;
         }
         if(map.getZoom()<5){
+          clearDisplayed();
           setLoading(false);
-          setNote(`${selectedLabel()} · zoom in to load NOTAM geometry.`);
+          setStatus("NOTAM");
+          setNote(selectedLabel()+" · zoom in to load NOTAM geometry.");
           return;
         }
-        controller?.abort();controller=new AbortController();
-        const seq=++requestSeq;
+        clearDisplayed();
+        if(!automatic&&retries>=MAX_AUTO_RETRIES&&Date.now()>=retryAt)retries=0;
+        // A viewport/time change cannot bypass the server's retry window.
+        if(Date.now()<retryAt){
+          await Promise.resolve();
+          queueRetry(seq);
+          return;
+        }
+        const requestController=new AbortController();controller=requestController;
         const selected=selectedLabel();
-        setStatus("NOTAM");
+        setStatus("NOTAM UPDATING");
         setLoading(true);
-        setNote(`Updating NOTAM view for ${selected}…`);
+        setNote("Updating NOTAM view for "+selected+"…");
         const b=bbox(.38);
         const q=new URLSearchParams({action:"map",z:String(Math.floor(map.getZoom())),at:getTimeIso(),...b});
         try{
-          const r=await fetch(`${api.notam}?${q}`,{cache:"default",signal:controller.signal});
+          const r=await fetch(api.notam+"?"+q,{cache:"no-store",signal:requestController.signal});
           const d=await r.json().catch(()=>null);
-          if(seq!==requestSeq)return;
-          if(!r.ok||!d?.ok||!d?.data)throw new Error(d?.error||`HTTP ${r.status}`);
+          if(seq!==requestSeq||!enabled())return;
+          if(isIndexPending(r,d)){
+            waitForIndex(r,seq);
+            return;
+          }
+          if(!r.ok||!d?.ok||d?.data?.type!=="FeatureCollection"||!Array.isArray(d.data.features))throw new Error(d?.referenceIndex==="invalid"?"Reference index could not be verified. Check Health.":d?.error||"HTTP "+r.status);
+          retryAt=0;retries=0;
           map.getSource(SOURCE)?.setData(d.data);
+          displayed=true;
           setLoading(false);
           const skipped=Number(d.schedule?.outside||d.schedule?.outsideSchedule||0);
           const unknown=Number(d.schedule?.unknown||0);
-          setStatus("NOTAM");
+          const stale=d.dataStatus&&d.dataStatus.ready!==true;
+          setStatus(stale?"NOTAM NOT CURRENT":"NOTAM",Boolean(stale));
           renderCoverage(d);
           if(skipped>0||unknown>0){
             const base=note()?.textContent||"";
-            const extra=[skipped>0?`${skipped} outside schedule`:null,unknown>0?`${unknown} schedule unparsed`:null].filter(Boolean).join(" · ");
-            if(extra)setNote(`${base} ${extra}.`);
+            const extra=[skipped>0?skipped+" outside schedule":null,unknown>0?unknown+" schedule unparsed":null].filter(Boolean).join(" · ");
+            if(extra)setNote(base+" "+extra+".");
           }
         }catch(e){
-          if(e?.name==="AbortError")return;
-          if(seq!==requestSeq)return;
+          if(e?.name==="AbortError"||seq!==requestSeq||!enabled())return;
+          retryAt=0;retries=0;
+          clearDisplayed();
           setLoading(false);
           setStatus("NOTAM ERROR",true);
-          setNote(`NOTAM view could not be updated for ${selected}.`);
+          setNote("NOTAM view could not be updated for "+selected+". "+(e?.message||"Request failed."));
+        }finally{
+          if(controller===requestController)controller=null;
         }
       }
 
@@ -205,9 +289,9 @@
           syncVisibility();
           if(active)load();
           else{
-            controller?.abort();
+            cancelLoad();
+            clearDisplayed();
             setLoading(false);
-            map.getCanvas().style.cursor="";
           }
         },
         refresh(){load();},

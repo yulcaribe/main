@@ -198,12 +198,19 @@ function nmsLocal(PDO $db,string $environment,bool $includeCounts=true):array{
     $initializing=in_array($mode,['initial-download','initial-load','recovery-full-load'],true)&&empty($cronState['complete']);
     $hasBaseline=!empty($state['last_full_load']);
     $index=is_array($cronState['referenceIndex']??null)?$cronState['referenceIndex']:[];
+    $indexReason=null;
     if(($index['status']??null)==='ready'){
         try{
             $path=ycNotamPreparedIndexPath();$size=is_file($path)&&!is_link($path)?@filesize($path):false;
-            if(!$hasBaseline||$initializing||($index['revision']??null)!==ycNotamDataRevision($state)||$size===false||$size<1||$size>16777216)$index['status']='pending';
-        }catch(Throwable){$index['status']='pending';}
-    }elseif(($index['status']??null)!=='error')$index['status']='pending';
+            if(!$hasBaseline)$indexReason='Initial load has not completed.';
+            elseif($initializing)$indexReason='Full dataset recovery is in progress.';
+            elseif(($index['revision']??null)!==ycNotamDataRevision($state))$indexReason='FAA dataset changed; waiting for its matching index.';
+            elseif($size===false||$size<1||$size>16777216)$indexReason='Prepared index file missing or outside the safe size limit.';
+        }catch(Throwable){$indexReason='Reference index metadata could not be checked.';}
+    }elseif(($index['status']??null)!=='error'){
+        $indexReason=!$hasBaseline?'Initial load has not completed.':($initializing?'Full dataset recovery is in progress.':(!empty($cronState['running'])?'Synchronization or index preparation in progress.':'Waiting for the first successful index build.'));
+    }
+    if($indexReason!==null){$index['status']='pending';$index['pendingReason']=$indexReason;}
     $cronState['referenceIndex']=$index;
     $cronStamp=isset($cronState['updatedAt'])?strtotime((string)$cronState['updatedAt']):false;
     $cronAge=$cronStamp===false?null:max(0,time()-$cronStamp);
