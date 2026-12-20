@@ -4,22 +4,87 @@ declare(strict_types=1);
 const YC_RUNTIME_RETENTION_DAYS = 3;
 const YC_RUNTIME_MAX_LOG_CONTEXT_BYTES = 12288;
 
+// Persistent application diagnostics are protected by health/runtime/.htaccess.
 function ycRuntimeRoot(): string {
-    $dir=dirname(__DIR__).DIRECTORY_SEPARATOR.'logs';
-    if(is_link($dir))throw new RuntimeException('Runtime log root must not be a symlink.');
-    if(!is_dir($dir)&&!@mkdir($dir,0700,true)&&!is_dir($dir))throw new RuntimeException('Runtime log root could not be created.');
+    $dir=dirname(__DIR__).DIRECTORY_SEPARATOR.'health'.DIRECTORY_SEPARATOR.'runtime';
+    if(is_link($dir)||!is_dir($dir)||!is_file($dir.DIRECTORY_SEPARATOR.'.htaccess'))throw new RuntimeException('Protected Health runtime directory is unavailable.');
     return $dir;
 }
-function ycRuntimeDir(string $kind): string {
-    if(!in_array($kind,['nms','health','raw-nms','state'],true))throw new InvalidArgumentException('Unknown runtime storage kind.');
-    $dir=ycRuntimeRoot().DIRECTORY_SEPARATOR.$kind;
+function ycRuntimeLegacyRoot(): string{return dirname(__DIR__).DIRECTORY_SEPARATOR.'logs';}
+function ycRuntimeDirAt(string $root,string $kind): string {
+    if(is_link($root)||!is_dir($root))throw new RuntimeException('Runtime storage root is unavailable.');
+    $dir=$root.DIRECTORY_SEPARATOR.$kind;
     if(is_link($dir))throw new RuntimeException('Runtime storage directory must not be a symlink.');
     if(!is_dir($dir)&&!@mkdir($dir,0700,true)&&!is_dir($dir))throw new RuntimeException('Runtime storage directory could not be created.');
     return $dir;
 }
+function ycRuntimeMigrationComplete(): bool {
+    $marker=ycRuntimeRoot().DIRECTORY_SEPARATOR.'migration-v1.json';
+    if(is_link($marker))throw new RuntimeException('Unsafe runtime migration marker.');
+    return is_file($marker);
+}
+function ycRuntimeStateRoot(): string {
+    // A request keeps the same state root even if migration completes concurrently.
+    // The NMS cron switches only while holding its existing exclusive pull lock.
+    static $root=null;
+    if($root===null)$root=ycRuntimeMigrationComplete()?ycRuntimeRoot():ycRuntimeLegacyRoot();
+    return $root;
+}
+function ycRuntimeDir(string $kind): string {
+    if(!in_array($kind,['nms','health','raw-nms','state','php'],true))throw new InvalidArgumentException('Unknown runtime storage kind.');
+    return ycRuntimeDirAt($kind==='state'?ycRuntimeStateRoot():ycRuntimeRoot(),$kind);
+}
 function ycRuntimeStatePath(string $name): string {
     if(!preg_match('/^[A-Za-z0-9_.-]+$/D',$name))throw new InvalidArgumentException('Invalid state filename.');
     return ycRuntimeDir('state').DIRECTORY_SEPARATOR.$name;
+}
+function ycRuntimeMigrateLegacy(): void {
+    // Called by the production NMS cron AFTER acquiring its existing lock.
+    // Copy and verify state before switching; never reset a saved FAA pull limit.
+    $root=ycRuntimeRoot();$old=ycRuntimeLegacyRoot();
+    if(is_link($old))throw new RuntimeException('Unsafe legacy runtime directory.');
+    if(!ycRuntimeMigrationComplete()){
+        $newState=ycRuntimeDirAt($root,'state');
+        $oldState=$old.DIRECTORY_SEPARATOR.'state';
+        if(is_link($oldState))throw new RuntimeException('Unsafe legacy state directory.');
+        if(is_dir($oldState))foreach(new DirectoryIterator($oldState)as$file){
+            if($file->isDot()||!preg_match('/^[A-Za-z0-9_.-]+\.json$/D',$file->getFilename()))continue;
+            if($file->isLink()||!$file->isFile())throw new RuntimeException('Unsafe legacy runtime state file.');
+            $from=$file->getPathname();$to=$newState.DIRECTORY_SEPARATOR.$file->getFilename();
+            if(is_link($to))throw new RuntimeException('Unsafe destination runtime state file.');
+            $tmp=$to.'.migration.'.getmypid().'.'.bin2hex(random_bytes(4));
+            try{
+                if(!@copy($from,$tmp))throw new RuntimeException('Legacy runtime state could not be copied.');
+                @chmod($tmp,0600);
+                $hash=@hash_file('sha256',$from);$copied=@hash_file('sha256',$tmp);
+                if($hash===false||$copied!==$hash||!@rename($tmp,$to))throw new RuntimeException('Legacy runtime state copy could not be verified.');
+            }finally{if(is_file($tmp))@unlink($tmp);}
+        }
+        ycRuntimeWriteJson($root.DIRECTORY_SEPARATOR.'migration-v1.json',['completedAt'=>gmdate('c'),'source'=>'logs/state']);
+    }
+    // Existing logs are moved without overwriting active daily files. Old state
+    // stays as a migration backup, never as an active pull-limit source.
+    $history=ycRuntimeDirAt($root,'history');
+    foreach(['nms','health','raw-nms']as$kind){
+        $source=$old.DIRECTORY_SEPARATOR.$kind;
+        if(!is_dir($source)||is_link($source))continue;
+        $active=ycRuntimeDirAt($root,$kind);$archive=ycRuntimeDirAt($history,$kind);
+        $pattern=ycRuntimeLogPattern($kind);
+        foreach(new DirectoryIterator($source)as$file){
+            if($file->isDot()||$file->isLink()||!$file->isFile()||!preg_match($pattern,$file->getFilename()))continue;
+            $dest=$active.DIRECTORY_SEPARATOR.$file->getFilename();
+            if(file_exists($dest)||is_link($dest))$dest=$archive.DIRECTORY_SEPARATOR.$file->getFilename();
+            if(!file_exists($dest)&&!is_link($dest))@rename($file->getPathname(),$dest);
+        }
+    }
+    $archive=ycRuntimeDirAt($history,'php');
+    foreach(['api'=>dirname(__DIR__).'/api/error_log','root'=>dirname(__DIR__).'/error_log']as$label=>$from){
+        if(!is_file($from)||is_link($from))continue;
+        $mtime=@filemtime($from);
+        $name='php-legacy-'.$label.'-'.gmdate('Y-m-d',$mtime===false?time():$mtime).'.log';
+        $dest=$archive.DIRECTORY_SEPARATOR.$name;
+        if(!file_exists($dest)&&!is_link($dest)&&@rename($from,$dest))@chmod($dest,0600);
+    }
 }
 function ycRuntimeReadJson(string $path,int $maxBytes=1048576): ?array {
     if(!is_file($path)||is_link($path))return null;$size=@filesize($path);if($size===false||$size<1||$size>$maxBytes)return null;
@@ -53,9 +118,38 @@ function ycReadNmsState(string $environment): ?array {
     if(is_array($state)){$state['recentIssues']=is_array($state['recentIssues']??null)?$state['recentIssues']:ycLegacyNmsIssues($state);try{ycRuntimeWriteJson($path,$state);}catch(Throwable){}return$state;}
     return null;
 }
+function ycRuntimeLogPattern(string $kind): string {
+    return match($kind){
+        'nms'=>'/^nms-(\d{4}-\d{2}-\d{2})\.log$/D',
+        'health'=>'/^health-(\d{4}-\d{2}-\d{2})\.log$/D',
+        'raw-nms'=>'/^raw-nms-(\d{4}-\d{2}-\d{2})\.jsonl(?:\.gz)?$/D',
+        'php'=>'/^php-[a-z0-9-]+-(\d{4}-\d{2}-\d{2})\.log$/D',
+        default=>throw new InvalidArgumentException('Unknown log kind.')
+    };
+}
+function ycRuntimeLogLocations(): array {
+    $root=ycRuntimeRoot();$old=ycRuntimeLegacyRoot();$locations=[];
+    foreach(['nms','health','raw-nms','php']as$kind){
+        $locations[$kind]=[$root.DIRECTORY_SEPARATOR.$kind,$kind];
+        $locations['history-'.$kind]=[$root.DIRECTORY_SEPARATOR.'history'.DIRECTORY_SEPARATOR.$kind,$kind];
+        if($kind!=='php')$locations['legacy-'.$kind]=[$old.DIRECTORY_SEPARATOR.$kind,$kind];
+    }
+    return $locations;
+}
+function ycRuntimeLogEntries(): Generator {
+    foreach(ycRuntimeLogLocations()as$type=>[$dir,$kind]){
+        if(!is_dir($dir)||is_link($dir)||is_link(dirname($dir)))continue;
+        try{
+            foreach(new DirectoryIterator($dir)as$file){
+                if($file->isDot()||$file->isLink()||!$file->isFile()||!preg_match(ycRuntimeLogPattern($kind),$file->getFilename(),$m))continue;
+                yield ['type'=>$type,'kind'=>$kind,'date'=>$m[1],'file'=>$file->getFilename(),'bytes'=>$file->getSize(),'modifiedAt'=>gmdate('c',$file->getMTime()),'mtime'=>$file->getMTime(),'path'=>$file->getPathname()];
+            }
+        }catch(Throwable){}
+    }
+}
 function ycRuntimeCleanup(int $days=YC_RUNTIME_RETENTION_DAYS): void {
-    $days=max(1,min(30,$days));$cutoff=time()-$days*86400;$patterns=['nms'=>'/^nms-\d{4}-\d{2}-\d{2}\.log$/D','health'=>'/^health-\d{4}-\d{2}-\d{2}\.log$/D','raw-nms'=>'/^raw-nms-\d{4}-\d{2}-\d{2}\.jsonl(?:\.gz)?$/D'];
-    foreach($patterns as$kind=>$pattern){$dir=ycRuntimeDir($kind);try{foreach(new DirectoryIterator($dir)as$file){if($file->isDot()||$file->isLink()||!$file->isFile()||!preg_match($pattern,$file->getFilename()))continue;if($file->getMTime()<$cutoff)@unlink($file->getPathname());}}catch(Throwable){}}
+    $cutoff=time()-max(1,min(30,$days))*86400;
+    foreach(ycRuntimeLogEntries()as$entry)if($entry['mtime']<$cutoff)@unlink($entry['path']);
 }
 function ycRuntimeLog(string $kind,string $level,string $message,array $context=[]): void {
     if(!in_array($kind,['nms','health'],true))throw new InvalidArgumentException('Invalid log kind.');static$cleaned=false;if(!$cleaned){ycRuntimeCleanup();$cleaned=true;}
@@ -70,11 +164,103 @@ function ycArchiveRawNmsJson(string $json): bool {
 }
 function ycArchiveRawNmsValue(mixed $value): bool {$json=json_encode($value,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE);return is_string($json)&&ycArchiveRawNmsJson($json);}
 function ycRuntimeLogFiles(): array {
-    $result=[];$patterns=['nms'=>'/^nms-(\d{4}-\d{2}-\d{2})\.log$/D','health'=>'/^health-(\d{4}-\d{2}-\d{2})\.log$/D','raw-nms'=>'/^raw-nms-(\d{4}-\d{2}-\d{2})\.jsonl(?:\.gz)?$/D'];
-    foreach($patterns as$kind=>$pattern){$dir=ycRuntimeDir($kind);try{foreach(new DirectoryIterator($dir)as$file){if($file->isDot()||$file->isLink()||!$file->isFile()||!preg_match($pattern,$file->getFilename(),$m))continue;$result[]=['type'=>$kind,'date'=>$m[1],'file'=>$file->getFilename(),'bytes'=>$file->getSize(),'modifiedAt'=>gmdate('c',$file->getMTime())];}}catch(Throwable){}}
-    usort($result,static function(array$a,array$b):int{$date=strcmp((string)$b['date'],(string)$a['date']);return$date!==0?$date:strcmp((string)$a['type'],(string)$b['type']);});return$result;
+    $result=[];
+    foreach(ycRuntimeLogEntries()as$entry){unset($entry['path'],$entry['mtime'],$entry['kind']);$result[]=$entry;}
+    usort($result,static fn(array $a,array $b):int=>strcmp($b['date'],$a['date'])?:strcmp($a['type'],$b['type'])?:strcmp($a['file'],$b['file']));
+    return $result;
 }
 function ycRuntimeResolveDownload(string $type,string $file): ?string {
-    $patterns=['nms'=>'/^nms-\d{4}-\d{2}-\d{2}\.log$/D','health'=>'/^health-\d{4}-\d{2}-\d{2}\.log$/D','raw-nms'=>'/^raw-nms-\d{4}-\d{2}-\d{2}\.jsonl(?:\.gz)?$/D'];
-    if(!isset($patterns[$type])||!preg_match($patterns[$type],$file)||basename($file)!==$file)return null;$dir=ycRuntimeDir($type);$candidate=$dir.DIRECTORY_SEPARATOR.$file;if(!is_file($candidate)||is_link($candidate))return null;$realDir=realpath($dir);$realFile=realpath($candidate);if($realDir===false||$realFile===false||!str_starts_with($realFile,$realDir.DIRECTORY_SEPARATOR))return null;return$realFile;
+    $locations=ycRuntimeLogLocations();
+    if(!isset($locations[$type])||basename($file)!==$file)return null;
+    [$dir,$kind]=$locations[$type];
+    if(!preg_match(ycRuntimeLogPattern($kind),$file)||!is_dir($dir)||is_link($dir)||is_link(dirname($dir)))return null;
+    $path=$dir.DIRECTORY_SEPARATOR.$file;
+    if(!is_file($path)||is_link($path))return null;
+    $realDir=realpath($dir);$realFile=realpath($path);
+    return $realDir!==false&&$realFile!==false&&str_starts_with($realFile,$realDir.DIRECTORY_SEPARATOR)?$realFile:null;
+}
+function ycRuntimeSafeDiagnostic(string $message): string {
+    $message=preg_replace('~https?://[^\s<>"\x27]+~i','[redacted URL]',$message)??$message;
+    $message=preg_replace('/\bBearer\s+[A-Za-z0-9._~+\/=-]+/i','Bearer [redacted]',$message)??$message;
+    $message=preg_replace('/\b(password|client_secret|access_token|authorization|token)\s*[:=]\s*["\x27]?[^\s,"\x27;]+/i','$1=[redacted]',$message)??$message;
+    return substr(trim(preg_replace('/[\x00-\x1f\x7f]+/',' ',$message)??$message),0,1200);
+}
+function ycRuntimeObserve(string $service): void {
+    static $active=false;
+    if($active||!in_array($service,['notam','metartaf','navdata','wafs','adsb','health','cron'],true))return;
+    $active=true;$started=microtime(true);$path=null;$configured=false;
+    $known=match($service){
+        'notam'=>['list','detail','filters','map','health'],
+        'health'=>['snapshot','session','login','logout','notams','log-files','log-download','settings-save','secret-reveal','nms-delta'],
+        'navdata'=>['health','airports','points','routes','airspaces','search'],
+        'wafs'=>['status','health','tile','image'],
+        'adsb'=>['status','area','icao'],
+        default=>[]
+    };
+    $raw=$_GET['action']??($service==='notam'?'list':'request');
+    $action=is_string($raw)&&in_array(strtolower($raw),$known,true)?strtolower($raw):'request';
+    try{
+        $path=ycRuntimeDir('php').DIRECTORY_SEPARATOR.'php-'.$service.'-'.gmdate('Y-m-d').'.log';
+        if(is_link($path))throw new RuntimeException('Unsafe PHP log file.');
+        @ini_set('display_errors','0');@ini_set('log_errors','1');@ini_set('zend.exception_ignore_args','1');
+        @ini_set('error_log',$path);
+        $configured=ini_get('error_log')===$path&&filter_var(ini_get('log_errors'),FILTER_VALIDATE_BOOLEAN);
+        if(is_file($path))@chmod($path,0600);
+    }catch(Throwable){}
+    // Free a small reserve before best-effort fatal-error reporting.
+    $reserve=str_repeat(' ',262144);
+    register_shutdown_function(static function()use($service,$action,$path,$configured,$started,&$reserve):void{
+        $reserve=null;$last=error_get_last();
+        $fatal=is_array($last)&&in_array($last['type']??0,[E_ERROR,E_PARSE,E_CORE_ERROR,E_COMPILE_ERROR,E_USER_ERROR,E_RECOVERABLE_ERROR],true);
+        $message=$fatal?ycRuntimeSafeDiagnostic(($last['message']??'PHP fatal error').' in '.($last['file']??'unknown').' on line '.($last['line']??0)):null;
+        try{
+            if($fatal&&!$configured&&is_string($path)&&!is_link($path))@error_log('['.gmdate('c').'] PHP Fatal error: '.$message.PHP_EOL,3,$path);
+            if(is_string($path)&&is_file($path)&&!is_link($path))@chmod($path,0600);
+            if(PHP_SAPI==='cli')return;
+            $http=http_response_code();$status=$fatal?500:(is_int($http)&&$http>=100?$http:200);
+            // Client validation/auth/rate-limit responses are not service failures.
+            if($status<200||($status>=400&&$status<500))return;
+            $statePath=ycRuntimeStatePath('api_status_'.$service.'_'.$action.'.json');
+            $old=ycRuntimeReadJson($statePath,16384)??[];$now=time();$at=gmdate('c',$now);
+            $oldAt=strtotime((string)($old['observedAt']??''))?:0;
+            if(($old['httpStatus']??null)===$status&&$now-$oldAt<60&&(!$fatal||($old['lastError']??null)===$message))return;
+            ycRuntimeWriteJson($statePath,['service'=>$service,'action'=>$action,'httpStatus'=>$status,'observedAt'=>$at,
+                'durationMs'=>round((microtime(true)-$started)*1000,1),'phpLogConfigured'=>$configured,
+                'lastSuccessAt'=>$status<400?$at:($old['lastSuccessAt']??null),
+                'lastErrorAt'=>$status>=500?$at:($old['lastErrorAt']??null),
+                'lastError'=>$status>=500?($message??'HTTP '.$status.' response'):($old['lastError']??null)]);
+        }catch(Throwable){}
+    });
+}
+function ycRuntimeRecentDiagnostics(): array {
+    try{
+        $cutoff=time()-YC_RUNTIME_RETENTION_DAYS*86400;$items=[];$statuses=[];
+        foreach(ycRuntimeLogEntries()as$entry){
+            if(!in_array($entry['kind'],['php','health'],true)||$entry['mtime']<$cutoff)continue;
+            $size=$entry['bytes'];$offset=max(0,$size-32768);$raw=@file_get_contents($entry['path'],false,null,$offset,32768);
+            if(!is_string($raw))continue;
+            if($offset>0){$first=strpos($raw,"\n");$raw=$first===false?'':substr($raw,$first+1);}
+            $service=$entry['kind']==='php'?preg_replace('/^php-(.+)-\d{4}-\d{2}-\d{2}\.log$/D','$1',$entry['file']):'health';
+            foreach(explode("\n",$raw)as$line){
+                if(!preg_match('/^\[([^\]]{1,80})\]\s*(.+)$/D',trim($line),$m))continue;
+                $ts=strtotime($m[1]);if($ts===false||$ts<$cutoff)continue;
+                if($entry['kind']==='health'&&!preg_match('/^(?:ERROR|WARNING)\b/',$m[2]))continue;
+                $summary=ycRuntimeSafeDiagnostic($m[2]);if($summary==='')continue;
+                $severity=preg_match('/\b(?:warning|notice|deprecated)\b/i',$summary)?'warning':'error';
+                $key=hash('sha256',$service."\n".$summary);$at=gmdate('c',$ts);
+                if(!isset($items[$key]))$items[$key]=['service'=>$service,'type'=>$entry['kind'],'severity'=>$severity,'summary'=>$summary,'firstAt'=>$at,'lastAt'=>$at,'occurrences'=>0,'details'=>['file'=>$entry['file']]];
+                $items[$key]['occurrences']++;
+                if(strcmp($at,$items[$key]['lastAt'])>0)$items[$key]['lastAt']=$at;
+                if(strcmp($at,$items[$key]['firstAt'])<0)$items[$key]['firstAt']=$at;
+            }
+        }
+        $dir=ycRuntimeDir('state');
+        foreach(new DirectoryIterator($dir)as$file){
+            if($file->isDot()||$file->isLink()||!$file->isFile()||!preg_match('/^api_status_[a-z0-9-]+_[a-z0-9-]+\.json$/D',$file->getFilename()))continue;
+            $value=ycRuntimeReadJson($file->getPathname(),16384);if(is_array($value))$statuses[]=$value;
+        }
+        usort($items,static fn(array$a,array$b):int=>strcmp($b['lastAt'],$a['lastAt']));
+        usort($statuses,static fn(array$a,array$b):int=>strcmp(($a['service']??'').'/'.($a['action']??''),($b['service']??'').'/'.($b['action']??'')));
+        return ['storage'=>'health/runtime','migrationComplete'=>ycRuntimeMigrationComplete(),'issues'=>array_slice($items,0,100),'apiStatuses'=>array_slice($statuses,0,80),'sampledLogBytesPerFile'=>32768];
+    }catch(Throwable){return ['storage'=>'health/runtime','migrationComplete'=>false,'issues'=>[],'apiStatuses'=>[],'error'=>'Runtime diagnostics could not be read.'];}
 }

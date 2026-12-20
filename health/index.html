@@ -33,13 +33,13 @@
         <details class="plain-block" open>
           <summary class="plain-block-head"><strong>NOTAM and System Status</strong><span id="health-overall-badge" class="badge">UNKNOWN</span></summary>
           <div id="health-overall" class="decode-list"></div><progress id="health-sync-progress" style="width:100%" hidden></progress><p id="health-sync-notice" class="source-line" aria-live="polite"></p>
-          <div class="plain-block-head"><strong>Recent Issues · 3 days</strong></div>
+          <div class="plain-block-head"><strong>Error Center · 3 days</strong></div><p id="health-runtime-note" class="source-line"></p>
           <div id="health-recent-issues" class="results"></div>
         </details>
 
         <details class="plain-block">
           <summary class="plain-block-head"><strong>API</strong><span id="health-api-badge" class="badge">UNKNOWN</span></summary>
-          <div id="health-api" class="decode-list"></div>
+          <div id="health-api" class="decode-list"></div><div class="plain-block-head"><strong>Last observed API responses</strong></div><div id="health-api-responses" class="decode-list"></div>
         </details>
 
         <details id="health-db-section" class="plain-block">
@@ -145,9 +145,12 @@
     snapshot=data;$("health-time").textContent=data.generatedAt||"";
     const net=data.network||{},api=net.api||{},files=data.apiFiles||{},db=data.database||{},local=data.nms||{},nmsConfig=data.nmsConfig||{},jobs=data.jobs||{},cron=local.cronState||{};
     const geometryWarnings=Number(cron.geometryWarnings||0),geometryDiagnostics=cron.geometryDiagnostics||{},unresolvedGeometry=Number(geometryDiagnostics.unresolvedCount||0),skipped=Number(cron.skipped||0),recentIssues=Array.isArray(cron.recentIssues)?cron.recentIssues:[];
+    const runtime=data.runtime||{},apiStatuses=Array.isArray(runtime.apiStatuses)?runtime.apiStatuses:[],runtimeIssues=Array.isArray(runtime.issues)?runtime.issues:[];
+    const allIssues=[...recentIssues.map(issue=>({...issue,service:"FAA NMS / Cron"})),...runtimeIssues].sort((a,b)=>Date.parse(b.lastAt||"")-Date.parse(a.lastAt||""));
+    const liveFailures=apiStatuses.filter(item=>Number(item.httpStatus)>=500&&Date.now()-Date.parse(item.observedAt||"")<=30*60*1000);
     const checked=net.checkedAt?Date.parse(net.checkedAt):NaN;
     const probeFresh=Number.isFinite(checked)&&Date.now()-checked<=30*60*1000;
-    const apiState=combine(Object.values(files).map(v=>v?"ok":"error").concat(["metartaf","notam","navdata","wafs","adsb"].map(k=>probeFresh?probeState(api[k]):"unknown")));
+    const apiState=combine(Object.values(files).map(v=>v?"ok":"error").concat(["metartaf","notam","navdata","wafs","adsb"].map(k=>probeFresh?probeState(api[k]):"unknown"),liveFailures.map(()=>"error")));
     const dbState=db.ok?"ok":"error",mapState=probeFresh?combine([probeState(net.mapPage),probeState(net.mapScript),probeState(net.maplibre),probeState(net.osm),probeState(api.navdata),probeState(api.notam)]):"unknown",weatherState=probeFresh?combine([probeState(api.metartaf),probeState(api.wafs),probeState(net.wafsFeed)]):"unknown",adsbState=probeFresh?probeState(api.adsb):"unknown";
     const syncState=nmsConfig.credentialsConfigured===false?"error":local.syncHealth||"unknown";
     const notamState=syncState==="ok"&&(recentIssues.length||unresolvedGeometry||skipped)?"warn":syncState;
@@ -182,7 +185,7 @@
       row("Last batch received / processed",cron.received==null?"—":esc(cron.received+" / "+(cron.batchProcessed??(cron.mode==="delta"?cron.processed:null)??"—"))),
       row("Skipped records",cron.skipped==null?"—":esc(cron.skipped)),
       row("FAA authentication",probeFresh?esc(probeLabel(net.faa)):"No recent test"),
-      row("Last error",lastError?'<span class="badge cancelled">ERROR</span> '+esc(lastError):"None recorded"),
+      row("Last sync error",lastError?'<span class="badge cancelled">ERROR</span> '+esc(lastError):"None recorded"),
       ...(lastError&&errorAt?[row("Last error time (UTC)",esc(errorAt))]:[]),
       ...(cron.requestId?[row("FAA request ID",esc(cron.requestId))]:[]),
       ...(waitingText?[row("Request limit",esc(waitingText))]:[]),
@@ -192,7 +195,9 @@
     $("health-sync-notice").textContent=syncReason+(waitingText?" "+waitingText:"")+(probeFresh?"":" Other service checks are stale; use Test all connections when needed.");
     const bar=$("health-sync-progress");bar.hidden=!progressValid;if(progressValid){bar.max=expected;bar.value=Math.min(processed,expected);}
     $("health-delta").disabled=loading||!canManualSync(local);
-    $("health-recent-issues").innerHTML=recentIssues.length?recentIssues.map(issue=>`<div class="notam-card"><strong>${esc(String(issue.severity||"warning").toUpperCase())} · ${esc(issue.type||"issue")}</strong><span class="source-line">${esc(issue.summary||"Issue recorded")}</span><span class="source-line">Last: ${esc(issue.lastAt||"—")} · occurrences: ${esc(issue.occurrences||1)}${issue.details?.requestId?" · request "+esc(issue.details.requestId):""}</span></div>`).join(""):'<div class="empty-box">No issues recorded in the last 3 days.</div>';
+    $("health-runtime-note").textContent=runtime.error||("Storage: "+(runtime.storage||"health/runtime")+(runtime.migrationComplete?" · Active":" · State migration pending")+". Recent PHP/Health log messages are sampled; full logs are available under Log Files.");
+    $("health-recent-issues").innerHTML=allIssues.length?allIssues.map(issue=>`<div class="notam-card"><strong>${esc(String(issue.severity||"warning").toUpperCase())} · ${esc(issue.service||issue.type||"issue")}</strong><span class="source-line">${esc(issue.summary||"Issue recorded")}</span><span class="source-line">Last: ${esc(issue.lastAt||"—")} · occurrences: ${esc(issue.occurrences||1)}${issue.details?.requestId?" · request "+esc(issue.details.requestId):""}${issue.details?.file?" · "+esc(issue.details.file):""}</span></div>`).join(""):'<div class="empty-box">No recent issues found.</div>';
+    $("health-api-responses").innerHTML=apiStatuses.length?apiStatuses.map(item=>row(item.service+" / "+item.action,esc("HTTP "+item.httpStatus+" · "+(item.observedAt||"—")+" · "+(item.durationMs??"—")+" ms"+(item.phpLogConfigured===false?" · PHP log redirection unavailable":"")))).join(""):"No observed responses yet.";
 
     $("health-api").innerHTML=Object.keys(files).map(name=>row(name,`${files[name]?"FILE OK":"FILE MISSING"}${api[name]?" · "+esc(probeLabel(api[name])):""}`)).join("");
     $("health-db").innerHTML=[row("Connection",label(dbState)),row("Server",esc(db.serverVersion||"—")),row("Host",esc(db.host||"—")),row("Port",esc(db.port||"—")),row("Database",esc(db.database||"—")),row("DB User",esc(db.user||"—")),row("Latency",db.latencyMs!=null?esc(db.latencyMs+" ms"):"—")].join("");$("health-db-counts").innerHTML=db.counts?Object.entries(db.counts).map(([name,value])=>row(name,esc(value??"—"))).join(""):"Table counts are loaded when database details are opened."

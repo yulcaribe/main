@@ -3,6 +3,8 @@ Options -Indexes
 <IfModule mod_rewrite.c>
     RewriteEngine On
     RewriteRule (^|/)\.git(?:/|$) - [F,L,NC]
+    RewriteRule ^health/runtime(?:/|$) - [F,L,NC]
+    RewriteRule (^|/)error_log$ - [F,L,NC]
     RewriteRule ^main(?:/(.*))?$ https://yulcaribe.com/$1 [R=308,L]
 </IfModule>
 

@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__.'/runtime_storage.php';
+if(PHP_SAPI!=='cli')ycRuntimeObserve('notam');
 
 // These browser-origin checks are defence in depth, not client authentication.
 function ycRejectRequest(int $status, string $message): never {
@@ -866,8 +867,7 @@ function validWhere(): string {return "n.source='FAA_NMS' AND n.environment='pro
 function addFeature(array $row,array &$features,array &$seenIds,array &$seenFeatures,DateTimeImmutable $at,array $replacementIndex,array $cancellationIndex,array &$mapStats): void {$id=(string)($row['nms_id'] ?? '');if ($id!=='' && (isset($seenIds[$id]) || isset($replacementIndex[$id]) || isset($cancellationIndex[$id]))) return;if (temporalState($row,$at,$replacementIndex,$cancellationIndex)!=='valid') return;$activity=scheduleActivity($row,$at);if ($activity['active'] === false) { $mapStats['outsideSchedule']++; return; }if ($activity['active'] === null) $mapStats['scheduleUnknown']++;$f=feature($row,$activity); if ($f===null) return;$hash=fingerprint($f); if(isset($seenFeatures[$hash]))return;if($id!=='')$seenIds[$id]=true; $seenFeatures[$hash]=true; $features[]=$f;}
 
 function geometryDiagnosticIds(string $bucket): array {
-    $path=rtrim(sys_get_temp_dir(),DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.'yulcaribe_nms'.DIRECTORY_SEPARATOR.'cron_state_production.json';
-    if(!is_file($path))return[];$raw=@file_get_contents($path);$state=is_string($raw)?json_decode($raw,true):null;if(!is_array($state))return[];
+    $state=ycReadNmsState('production');if(!is_array($state))return[];
     $items=$state['geometryDiagnostics'][$bucket]??[];if(!is_array($items))return[];$ids=[];
     foreach($items as$item){if(!is_array($item))continue;$id=trim((string)($item['nmsId']??''));if($id!==''&&strlen($id)<=150)$ids[$id]=true;}
     return array_keys($ids);

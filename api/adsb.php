@@ -1,6 +1,9 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/runtime_storage.php';
+if(PHP_SAPI!=='cli')ycRuntimeObserve('adsb');
+
 function ycAdsbSameOrigin(string $url): bool {
     $parts = parse_url($url);
     return is_array($parts)

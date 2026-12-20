@@ -8,6 +8,7 @@ if (PHP_SAPI !== 'cli') {
 
 require_once __DIR__.'/notam.php';
 require_once __DIR__.'/runtime_storage.php';
+ycRuntimeObserve('cron');
 
 const NMS_USER_AGENT = 'YulCaribe-NMS/1.0 (+https://yulcaribe.com)';
 
@@ -1110,8 +1111,9 @@ if(!$lock){try{nmsCronWriteState($environment,['ok'=>false,'mode'=>'exception','
 if(!flock($lock,LOCK_EX|LOCK_NB)){fclose($lock);exit(0);}
 $pdo=null;$mode='blocked';
 try{
-    $GLOBALS['nmsCacheCleanup']=nmsCleanupTransientCaches();
     if($environment!=='production')throw new RuntimeException('Automatic NMS cron is enabled only for production.');
+    ycRuntimeMigrateLegacy();
+    $GLOBALS['nmsCacheCleanup']=nmsCleanupTransientCaches();
     $pdo=nmsDb();$sync=nmsSyncState($pdo,$environment);
     // Initialize before replacing the legacy cron heartbeat; preserve recent failed bulk attempts.
     nmsInitPullGuard($pdo,$environment,$sync);

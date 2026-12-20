@@ -1,6 +1,9 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/runtime_storage.php';
+if(PHP_SAPI!=='cli')ycRuntimeObserve('navdata');
+
 // These browser-origin checks are defence in depth, not client authentication.
 function ycRejectRequest(int $status, string $message): never {
     http_response_code($status);

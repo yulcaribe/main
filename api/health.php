@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__.'/runtime_storage.php';
+if(PHP_SAPI!=='cli')ycRuntimeObserve('health');
 
 // These browser-origin checks are defence in depth, not client authentication.
 function ycRejectRequest(int $status, string $message): never {
@@ -286,7 +287,7 @@ try{
     if($action==='login'){method('POST');$body=json_decode((string)file_get_contents('php://input',false,null,0,16385),true);if(!is_array($body))$body=[];if(!is_string($body['password']??null)||strlen($body['password'])>4096)out(400,['ok'=>false,'error'=>'Invalid password input.']);if(!login($body['password']))out(401,['ok'=>false,'error'=>'Invalid Health password.']);out(200,['ok'=>true,'authenticated'=>true]);}
     if($action==='logout'){method('POST');logout();out(200,['ok'=>true,'authenticated'=>false]);}
     if(!authenticated())out(403,['ok'=>false,'error'=>'Health authentication required.']);
-    if($action==='snapshot'){method('GET');$db=pdo();$cfg=nmsConfig();$includeCounts=($_GET['stats']??'0')==='1';$includeDetails=($_GET['details']??'0')==='1';$local=nmsLocal($db,$cfg['environment'],$includeCounts);$apis=['metartaf','notam','navdata','wafs','adsb','health','cron'];$files=[];foreach($apis as$api)$files[$api]=is_file(__DIR__.'/'.$api.'.php');out(200,['ok'=>true,'generatedAt'=>gmdate('c'),'php'=>['version'=>PHP_VERSION],'database'=>databaseInfo($includeDetails),'nms'=>$local,'nmsConfig'=>['environment'=>$cfg['environment'],'credentialsConfigured'=>$cfg['credentialsConfigured'],'managedByEnv'=>$cfg['managedByEnv']],'network'=>networkProbe(($_GET['probe']??'0')==='1'),'apiFiles'=>$files,'jobs'=>jobs($local,$includeDetails),'settings'=>settings()]);}
+    if($action==='snapshot'){method('GET');$db=pdo();$cfg=nmsConfig();$includeCounts=($_GET['stats']??'0')==='1';$includeDetails=($_GET['details']??'0')==='1';$local=nmsLocal($db,$cfg['environment'],$includeCounts);$apis=['metartaf','notam','navdata','wafs','adsb','health','cron'];$files=[];foreach($apis as$api)$files[$api]=is_file(__DIR__.'/'.$api.'.php');out(200,['ok'=>true,'generatedAt'=>gmdate('c'),'php'=>['version'=>PHP_VERSION],'database'=>databaseInfo($includeDetails),'nms'=>$local,'nmsConfig'=>['environment'=>$cfg['environment'],'credentialsConfigured'=>$cfg['credentialsConfigured'],'managedByEnv'=>$cfg['managedByEnv']],'network'=>networkProbe(($_GET['probe']??'0')==='1'),'apiFiles'=>$files,'jobs'=>jobs($local,$includeDetails),'runtime'=>ycRuntimeRecentDiagnostics(),'settings'=>settings()]);}
     if($action==='notams'){method('GET');out(200,['ok'=>true,'items'=>latestNotams((int)($_GET['limit']??20))]);}
     if($action==='log-files'){method('GET');ycRuntimeCleanup(3);out(200,['ok'=>true,'retentionDays'=>3,'files'=>ycRuntimeLogFiles()]);}
     if($action==='log-download'){method('GET');streamLogDownload(trim((string)($_GET['type']??'')),trim((string)($_GET['file']??'')));}
