@@ -387,7 +387,9 @@ function notamIssued(array $row): ?int {
     try{$d=new DateTimeImmutable($issued);if(DateTimeImmutable::getLastErrors()!==false)return null;return $d->getTimestamp();}catch(Throwable){return null;}
 }
 function referenceChronology(array $event,array $target): bool {
-    $issued=notamIssued($event);$previous=notamIssued($target);
+    return referenceChronologyIssued($event,$target,notamIssued($event),notamIssued($target));
+}
+function referenceChronologyIssued(array $event,array $target,?int $issued,?int $previous): bool {
     if($issued===null||$previous===null||$previous>=$issued||strtoupper((string)($target['notam_type']??''))==='C')return false;
     $eventYear=(int)gmdate('Y',$issued);$targetYear=(int)gmdate('Y',$previous);
     foreach([[$event,$eventYear],[$target,$targetYear]]as[$r,$y]){
@@ -501,7 +503,30 @@ function unresolvedReference(array &$result,array $row,?string $target,string $r
     if (count($d['items'])<20) $d['items'][]=['nmsId'=>(string)($row['nms_id']??''),'ident'=>ident($row),'reference'=>$target,'reason'=>$reason];
 }
 
-function resolveNotamReferences(PDO $pdo,array $events,string $environment,DateTimeImmutable $at): array {
+// MySQL buffers result sets by default, even when fetch() is used.
+// Consume each raw record before issuing another query on this connection.
+function referenceRows(PDO $pdo,string $sql,array $params): Generator {
+    $mysql=$pdo->getAttribute(PDO::ATTR_DRIVER_NAME)==='mysql';
+    $buffered=null;$stmt=null;
+    try {
+        if($mysql){
+            $buffered=(bool)$pdo->getAttribute(PDO::MYSQL_ATTR_USE_BUFFERED_QUERY);
+            if(!$pdo->setAttribute(PDO::MYSQL_ATTR_USE_BUFFERED_QUERY,false))throw new RuntimeException('Could not stream NOTAM references.');
+        }
+        $stmt=$pdo->prepare($sql);$stmt->execute($params);
+        while(($row=$stmt->fetch(PDO::FETCH_ASSOC))!==false)yield $row;
+    }finally{
+        try{if($stmt!==null)$stmt->closeCursor();}
+        finally{if($buffered!==null)$pdo->setAttribute(PDO::MYSQL_ATTR_USE_BUFFERED_QUERY,$buffered);}
+    }
+}
+
+// Store only identity and chronology fields after verifying the raw provider data.
+function compactReferenceRow(array $row): array {
+    return array_intersect_key($row,['nms_id'=>true,'series'=>true,'number'=>true,'year'=>true,'notam_type'=>true,'effective_start'=>true,'last_updated'=>true]);
+}
+
+function resolveNotamReferences(PDO $pdo,iterable $events,string $environment,DateTimeImmutable $at): array {
     $result=['replacement'=>[],'cancellation'=>[],'byEvent'=>[],'diagnostics'=>['total'=>0,'resolved'=>0,'unresolved'=>0,'reasons'=>[],'items'=>[]]];
     $groups=[];
     foreach ($events as $row) {
@@ -520,8 +545,10 @@ function resolveNotamReferences(PDO $pdo,array $events,string $environment,DateT
         if ($scope===null) { unresolvedReference($result,$row,$target,'publisher_or_scope_unverified');continue; }
         $key=json_encode([$scope['account'],$scope['fir'],$scope['reference_location'],$target],JSON_THROW_ON_ERROR);
         if (!isset($groups[$key])) $groups[$key]=['lookup'=>[$scope['account'],$scope['fir'],$scope['reference_location'],$m[1],$m[2],$m[2].'/'.$m[3],$target,2000+(int)$m[3],(int)$m[3]],'events'=>[]];
-        $groups[$key]['events'][]=['row'=>$row,'target'=>$target,'scope'=>$scope,'prefix'=>$type==='R'?'replacement':'cancellation'];
+        $groups[$key]['events'][]=['row'=>compactReferenceRow($row),'issued'=>$issued,'target'=>$target,'scope'=>$scope,'prefix'=>$type==='R'?'replacement':'cancellation'];
     }
+    // The event cursor has been fully consumed; candidate queries can now use the same PDO connection.
+    unset($row,$events);
     foreach (array_chunk(array_values($groups),100) as $chunk) {
         $wanted=[];$params=[];
         foreach ($chunk as $i=>$group) {
@@ -532,19 +559,25 @@ function resolveNotamReferences(PDO $pdo,array $events,string $environment,DateT
         // A bounded batch replaces one SELECT per reference. A truncated batch cannot prove uniqueness.
         $limit=count($chunk)*4;
         $sql="SELECT w.lookup_id,n.nms_id,n.series,n.number,n.year,n.notam_type,n.raw_json,n.account_id,n.affected_fir,n.location,n.icao_location FROM (".implode(' UNION ALL ',$wanted).") w JOIN notams n ON n.account_id=w.account AND n.affected_fir=w.fir AND COALESCE(NULLIF(n.icao_location,''),n.location)=w.reference_location AND n.series=w.series AND (n.number=w.serial OR n.number=w.serial_slash OR n.number=w.target) AND (n.year=w.year4 OR n.year=w.year2 OR n.year IS NULL) WHERE n.source='FAA_NMS' AND n.environment=? LIMIT ".($limit+1);
-        $stmt=$pdo->prepare($sql);$stmt->execute($params);$rows=$stmt->fetchAll(PDO::FETCH_ASSOC);$overflow=count($rows)>$limit;$candidates=[];
-        if (!$overflow) foreach ($rows as $row) $candidates[(int)$row['lookup_id']][]=['row'=>$row,'scope'=>referenceScope($row)];
+        $count=0;$candidates=[];
+        foreach(referenceRows($pdo,$sql,$params)as$row){
+            $count++;
+            if($count>$limit)continue;
+            $candidates[(int)$row['lookup_id']][]=['row'=>compactReferenceRow($row),'scope'=>referenceScope($row),'issued'=>notamIssued($row)];
+        }
+        unset($row);$overflow=$count>$limit;
+        if($overflow)$candidates=[];
         foreach ($chunk as $i=>$group) foreach ($group['events'] as $entry) {
             $event=$entry['row'];$target=$entry['target'];$matches=[];$unknown=false;
             foreach ($candidates[$i]??[] as $candidate) {
                 if ($candidate['scope']===null || identKey($candidate['row'])!==$target) { $unknown=true;continue; }
-                if ($candidate['scope']===$entry['scope']) $matches[]=$candidate['row'];
+                if ($candidate['scope']===$entry['scope']) $matches[]=$candidate;
             }
             $reason=$overflow?'candidate_limit':($unknown?'candidate_unverified':(count($matches)>1?'ambiguous_target':null));
             if ($reason===null && !$matches) $reason=empty($candidates[$i])?'target_missing':'publisher_or_scope_mismatch';
-            if ($reason===null && ((string)$matches[0]['nms_id']===(string)$event['nms_id'] || !referenceChronology($event,$matches[0]))) $reason='chronology_invalid';
+            if ($reason===null && ((string)$matches[0]['row']['nms_id']===(string)$event['nms_id'] || !referenceChronologyIssued($event,$matches[0]['row'],$entry['issued'],$matches[0]['issued']))) $reason='chronology_invalid';
             if ($reason!==null) { unresolvedReference($result,$event,$target,$reason);continue; }
-            $id=(string)$matches[0]['nms_id'];$prefix=$entry['prefix'];
+            $id=(string)$matches[0]['row']['nms_id'];$prefix=$entry['prefix'];
             $meta=[$prefix.'Id'=>(string)$event['nms_id'],$prefix.'Ident'=>ident($event),'effectiveStart'=>$event['effective_start']??$event['last_updated']??null];
             $result[$prefix][$id]??=$meta;
             $result['byEvent'][(string)$event['nms_id']]=['id'=>$id,'ident'=>$target];
@@ -558,9 +591,8 @@ function referenceBundle(PDO $pdo,DateTimeImmutable $at): array {
     static $cachedPdo=null,$cachedAt=null,$cached=null;
     $time=$at->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
     if ($cachedPdo===$pdo && $cachedAt===$time && $cached!==null) return $cached;
-    $stmt=$pdo->prepare("SELECT nms_id,series,number,year,notam_type,notam_text,raw_json,effective_start,last_updated,account_id,affected_fir,location,icao_location FROM notams WHERE source='FAA_NMS' AND environment='production' AND UPPER(COALESCE(notam_type,'')) IN ('R','C') AND COALESCE(effective_start,last_updated)<=:at ORDER BY COALESCE(effective_start,last_updated),nms_id");
-    $stmt->execute(['at'=>$time]);
-    $cached=resolveNotamReferences($pdo,$stmt->fetchAll(PDO::FETCH_ASSOC),'production',$at);
+    $sql="SELECT nms_id,series,number,year,notam_type,notam_text,raw_json,effective_start,last_updated,account_id,affected_fir,location,icao_location FROM notams WHERE source='FAA_NMS' AND environment='production' AND UPPER(COALESCE(notam_type,'')) IN ('R','C') AND COALESCE(effective_start,last_updated)<=:at ORDER BY COALESCE(effective_start,last_updated),nms_id";
+    $cached=resolveNotamReferences($pdo,referenceRows($pdo,$sql,['at'=>$time]),'production',$at);
     $cachedPdo=$pdo;$cachedAt=$time;
     return $cached;
 }
@@ -672,6 +704,20 @@ function listReferenceBundle(PDO $pdo,DateTimeImmutable $at,array $sync): array 
 function listReferenceSummary(array $bundle):array{$summary=$bundle['diagnostics'];unset($summary['items']);return ['scope'=>'dataset']+$summary;}
 function listReadSnapshot(PDO $pdo):void{
     if(!$pdo->inTransaction()){$pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');$pdo->beginTransaction();}
+}
+
+// Reject unbounded list requests before connecting to the database.
+function notamSearchError(array $query): ?string {
+    $q=trim((string)($query['q']??''));
+    $icao=strtoupper(trim((string)($query['icao']??'')));
+    $fir=strtoupper(trim((string)($query['fir']??'')));
+    if(strlen($q)>200)return 'Arama en fazla 200 bayt olabilir.';
+    if($icao!==''&&!preg_match('/^[A-Z0-9]{4}$/D',$icao))return 'ICAO kodu 4 karakter olmalıdır.';
+    if($fir!==''&&!preg_match('/^[A-Z0-9]{4}$/D',$fir))return 'FIR kodu 4 karakter olmalıdır.';
+    $length=preg_match_all('/[\p{L}\p{N}]/u',$q);
+    if($q!==''&&($length===false||$length<3))return 'Arama en az 3 harf veya rakam içermelidir.';
+    if($q===''&&$icao===''&&$fir==='')return 'Aramak için en az 3 harf veya rakam, ICAO veya FIR kodu girin.';
+    return null;
 }
 
 function listAction(PDO $pdo): never {
@@ -893,7 +939,9 @@ function mapAction(PDO $pdo): never {
 if (PHP_SAPI !== 'cli') {
 try {
     if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'GET') {header('Allow: GET');out(405,['ok'=>false,'error'=>'HTTP method not allowed.']);}
-    $pdo=db();$action=strtolower((string)($_GET['action'] ?? 'list'));
+    $action=strtolower(trim((string)($_GET['action'] ?? 'list')));
+    if($action==='list'&&($searchError=notamSearchError($_GET))!==null)out(400,['ok'=>false,'searchRequired'=>true,'error'=>$searchError]);
+    $pdo=db();
     if($action==='list')listAction($pdo);if($action==='filters')filtersAction($pdo);if($action==='detail')detailAction($pdo);if($action==='map')mapAction($pdo);if($action==='health')out(200,['ok'=>true,'resource'=>'notam','displaySource'=>'FAA.GOV NOTAM SERVICE','records'=>(int)$pdo->query("SELECT COUNT(*) FROM notams WHERE source='FAA_NMS' AND environment='production'")->fetchColumn()]);out(400,['ok'=>false,'error'=>'Bilinmeyen action.']);
 } catch(Throwable $e) {error_log('[notam] ' . $e->getMessage());out(500,['ok'=>false,'error'=>'NOTAM isteği işlenemedi.']);}
 

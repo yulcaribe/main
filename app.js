@@ -337,6 +337,23 @@
     const fmt = value => { if (!value) return "—"; const d = new Date(String(value).includes("T") ? value : String(value).replace(" ", "T") + "Z"); return Number.isNaN(d.getTime()) ? String(value) : new Intl.DateTimeFormat("tr-TR", {timeZone:"UTC",day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit",hour12:false}).format(d) + " UTC"; };
     const stateLabel = s => ({valid:"GEÇERLİ",future:"GELECEK",expired:"GEÇMİŞ",cancelled:"İPTAL",replaced:"DEĞİŞTİRİLDİ"})[s] || String(s || "").toUpperCase();
 
+    const searchPrompt = "En az 3 harf veya rakam, ICAO ya da FIR kodu girip Ara'ya basın.";
+    function searchError() {
+      const q=fields.q?.value.trim()||"",icao=fields.icao?.value.trim().toUpperCase()||"",fir=fields.fir?.value.trim().toUpperCase()||"";
+      if(icao&&!/^[A-Z0-9]{4}$/.test(icao))return "ICAO kodu 4 karakter olmalıdır.";
+      if(fir&&!/^[A-Z0-9]{4}$/.test(fir))return "FIR kodu 4 karakter olmalıdır.";
+      if(q&&(q.match(/[\p{L}\p{N}]/gu)||[]).length<3)return "Arama en az 3 harf veya rakam içermelidir.";
+      if(!q&&!icao&&!fir)return searchPrompt;
+      return "";
+    }
+    function showSearchPrompt(message=searchPrompt) {
+      controller?.abort();controller=null;currentPage=1;
+      results.textContent="";const empty=document.createElement("div");empty.className="empty-box";empty.textContent=message;results.appendChild(empty);
+      if(fields.count)fields.count.textContent="—";if(fields.label)fields.label.textContent="NOTAM";
+      if(fields.status)fields.status.textContent="Arama bekleniyor";if(fields.pageInfo)fields.pageInfo.textContent="—";
+      if(fields.prev)fields.prev.disabled=true;if(fields.next)fields.next.disabled=true;if(fields.apply)fields.apply.disabled=false;
+    }
+
     function addOptions(select, values) {
       if (!select) return;
       const current = select.value;
@@ -344,14 +361,18 @@
       select.value = current;
     }
 
+    let filtersLoaded=false,filtersLoading=false;
     async function loadFilters() {
+      if(filtersLoaded||filtersLoading)return;filtersLoading=true;
       try {
         const response = await fetch("/api/notam.php?action=filters", {cache:"default"});
         const data = await response.json();
         if (!response.ok || !data?.ok) throw new Error();
         addOptions(fields.type, data.options?.type); addOptions(fields.classification, data.options?.classification); addOptions(fields.scope, data.options?.scope); addOptions(fields.traffic, data.options?.traffic);
         if (fields.source) fields.source.textContent = data.source || "FAA NMS";
+        filtersLoaded=true;
       } catch (_) { if (fields.source) fields.source.textContent = "FAA NMS"; }
+      finally{filtersLoading=false;}
     }
 
     function params(targetPage = currentPage) {
@@ -433,6 +454,7 @@
     }
 
     async function load(targetPage = currentPage) {
+      const validation=searchError();if(validation){showSearchPrompt(validation);return;}
       controller?.abort(); const requestController=new AbortController();controller=requestController;currentPage=Math.max(1,targetPage);
       const q = params(currentPage);
       if (fields.status) fields.status.textContent = "FAA NMS verisi yükleniyor…";
@@ -460,12 +482,13 @@
     function normalizeCode(el) { if (el) el.value = el.value.toUpperCase().replace(/[^A-Z0-9]/g, ""); }
     [fields.icao,fields.fir,fields.purpose,fields.selection].forEach(el => el?.addEventListener("input", () => normalizeCode(el)));
     fields.apply?.addEventListener("click", () => load(1));
-    fields.reset?.addEventListener("click", () => { Object.values(fields).forEach(() => {}); if(fields.q)fields.q.value="";if(fields.icao)fields.icao.value="";if(fields.fir)fields.fir.value="";if(fields.state)fields.state.value="valid";if(fields.at)fields.at.value=utcInputNow();if(fields.type)fields.type.value="";if(fields.classification)fields.classification.value="";if(fields.scope)fields.scope.value="";if(fields.traffic)fields.traffic.value="";if(fields.purpose)fields.purpose.value="";if(fields.selection)fields.selection.value="";if(fields.sort)fields.sort.value="updated_desc";if(fields.limit)fields.limit.value="25";load(1); });
+    fields.reset?.addEventListener("click", () => { Object.values(fields).forEach(() => {}); if(fields.q)fields.q.value="";if(fields.icao)fields.icao.value="";if(fields.fir)fields.fir.value="";if(fields.state)fields.state.value="valid";if(fields.at)fields.at.value=utcInputNow();if(fields.type)fields.type.value="";if(fields.classification)fields.classification.value="";if(fields.scope)fields.scope.value="";if(fields.traffic)fields.traffic.value="";if(fields.purpose)fields.purpose.value="";if(fields.selection)fields.selection.value="";if(fields.sort)fields.sort.value="updated_desc";if(fields.limit)fields.limit.value="25";showSearchPrompt(); });
     fields.prev?.addEventListener("click", () => load(currentPage - 1));
     fields.next?.addEventListener("click", () => load(currentPage + 1));
-    [fields.q,fields.icao].forEach(el => el?.addEventListener("keydown", e => { if (e.key === "Enter") load(1); }));
+    [fields.q,fields.icao,fields.fir,fields.purpose,fields.selection].forEach(el => el?.addEventListener("keydown", e => { if (e.key === "Enter") {e.preventDefault();load(1);} }));
+    const advanced=$("notam-advanced");advanced?.addEventListener("toggle",()=>{if(advanced.open)loadFilters();});
     if (fields.at) fields.at.value = utcInputNow();
-    load(1);loadFilters();
+    showSearchPrompt();
   }
 
   initShell();

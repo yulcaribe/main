@@ -32,13 +32,13 @@
       <p class="notam-disclaimer">Verify with local authorities before operational use.</p>
 
       <div class="filter-grid" aria-label="NOTAM filtreleri">
-        <label><span>Arama</span><input id="f-q" type="search" placeholder="NOTAM no, metin…"></label>
+        <label><span>Arama</span><input id="f-q" type="search" minlength="3" maxlength="200" placeholder="NOTAM no, metin (en az 3 karakter)"></label>
         <label><span>ICAO</span><input id="f-icao" maxlength="4" placeholder="LTAI"></label>
         <label><span>FIR</span><input id="f-fir" maxlength="4" placeholder="LTAA"></label>
         <label><span>Zaman durumu</span><select id="f-state"><option value="valid">Geçerli</option><option value="future">Gelecek</option><option value="expired">Geçmiş</option><option value="cancelled">İptal</option><option value="replaced">Değiştirildi</option><option value="all">Tümü</option></select></label>
         <label><span>UTC</span><input id="f-at" type="datetime-local" step="60"></label>
       </div>
-      <details class="plain-block">
+      <details id="notam-advanced" class="plain-block">
         <summary class="plain-block-head"><strong>Gelişmiş filtreler</strong></summary>
         <div class="filter-grid">
         <label><span>Tip</span><select id="f-type"><option value="">Tümü</option></select></label>
@@ -53,22 +53,22 @@
       </details>
 
       <div class="filter-actions">
-        <button id="apply" type="button">Filtrele</button>
+        <button id="apply" type="button">Ara</button>
         <button id="reset" type="button">Sıfırla</button>
       </div>
     </section>
 
     <section class="result-summary">
       <div><strong id="result-count">—</strong> <span id="result-label">NOTAM</span></div>
-      <span id="status">Hazırlanıyor…</span>
+      <span id="status">Arama bekleniyor</span>
     </section>
 
-    <section id="results" class="results" aria-live="polite"></section>
+    <section id="results" class="results" aria-live="polite"><div class="empty-box">En az 3 harf veya rakam, ICAO ya da FIR kodu girip Ara'ya basın.</div></section>
 
     <nav class="pager" aria-label="Sayfalama">
-      <button id="prev" type="button">← Önceki</button>
+      <button id="prev" type="button" disabled>← Önceki</button>
       <span id="page-info">—</span>
-      <button id="next" type="button">Sonraki →</button>
+      <button id="next" type="button" disabled>Sonraki →</button>
     </nav>
   </main>
 
@@ -78,6 +78,6 @@
     <a href="/notam/" data-nav="notam" aria-current="page">NOTAM</a>
   </nav>
 
-  <script src="/app.js?v=4" defer></script>
+  <script src="/app.js?v=5" defer></script>
 </body>
 </html>
