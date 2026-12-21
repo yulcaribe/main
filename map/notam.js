@@ -19,6 +19,7 @@
       let controller = null;
       let requestSeq = 0;
       let retryTimer = null, retryAt = 0, retries = 0;
+      let pendingMapping = false, pendingProgress = '';
       let displayed = false, shownPopup = null;
       const MAX_AUTO_RETRIES = 6;
       const toggle = document.querySelector('[data-nav-layer="notam"]');
@@ -123,7 +124,7 @@
           if(isIndexPending(r,d)){
             const seq=cancelLoad();
             clearDisplayed();
-            waitForIndex(r,seq);
+            waitForIndex(r,seq,d);
             return;
           }
           const target=pop?.getElement()?.querySelector("[data-notam-detail]");
@@ -143,7 +144,9 @@
         const freshness=sync&&sync.ready!==true
           ? " Dataset not confirmed current ("+String(sync.status||"unknown")+")."+(sync.lastSuccessfulSyncUtc?" Last successful FAA update: "+sync.lastSuccessfulSyncUtc+" UTC.":"")
           : "";
-        const note = (message) => setNote(message + freshness + (unresolved > 0
+        const limitNote=payload?.truncated?" Result limit reached; zoom in to see all matching geometries.":"";
+        const unmappedNote=Number(payload?.mapping?.unmapped||0)>0?" Only prepared geometries are displayed; unmapped and text-only NOTAMs remain in the NOTAM list.":"";
+        const note = (message) => setNote(message + freshness + limitNote + unmappedNote + (unresolved > 0
           ? " "+unresolved+" unresolved cancellation/replacement references across the dataset; related NOTAMs may still appear." : ""));
         const selected = payload?.atUtc
           ? String(payload.atUtc).slice(0,16).replace("T"," ") + "Z"
@@ -182,7 +185,7 @@
         map.getCanvas().style.cursor="";
       }
       function isIndexPending(response,payload){
-        return response.status===503&&payload?.referenceIndex==="pending";
+        return response.status===503&&(payload?.referenceIndex==="pending"||payload?.mapping==="pending");
       }
       function retryDelay(response){
         const value=String(response.headers?.get("Retry-After")||"").trim();
@@ -197,12 +200,12 @@
         if(retries>=MAX_AUTO_RETRIES||!Number.isFinite(delay)||delay>300000){
           setLoading(false);
           setStatus("NOTAM UNAVAILABLE",true);
-          setNote("Reference index is still unavailable. Automatic retry paused. Move the map or select NOTAM again after the index is ready.");
+          setNote((pendingMapping?"Mapping preparation":"Reference index preparation")+" is still in progress. Automatic retry paused. Check Health and select NOTAM again when ready.");
           return;
         }
-        setStatus("NOTAM UPDATING");
+        setStatus(pendingMapping?"MAPPING UPDATING":"NOTAM UPDATING");
         setLoading(true);
-        setNote("NOTAM reference index is being updated. Geometry hidden until verified. Retrying in "+Math.ceil(delay/1000)+"s.");
+        setNote((pendingMapping?"NOTAM mapping is being prepared."+pendingProgress:"NOTAM reference index is being updated.")+" Geometry hidden until verified. Retrying in "+Math.ceil(delay/1000)+"s.");
         retryTimer=setTimeout(()=>{
           retryTimer=null;
           if(seq!==requestSeq||!enabled()||map.getZoom()<5)return;
@@ -210,7 +213,9 @@
           void load(true);
         },delay);
       }
-      function waitForIndex(response,seq){
+      function waitForIndex(response,seq,payload){
+        pendingMapping=payload?.mapping==='pending';
+        pendingProgress=pendingMapping&&Number(payload.total)>0?' '+Number(payload.processed||0).toLocaleString('en-US')+' / '+Number(payload.total).toLocaleString('en-US')+' processed.':'';
         clearDisplayed();
         retryAt=Date.now()+retryDelay(response);
         queueRetry(seq);
@@ -250,18 +255,18 @@
           const d=await r.json().catch(()=>null);
           if(seq!==requestSeq||!enabled())return;
           if(isIndexPending(r,d)){
-            waitForIndex(r,seq);
+            waitForIndex(r,seq,d);
             return;
           }
-          if(!r.ok||!d?.ok||d?.data?.type!=="FeatureCollection"||!Array.isArray(d.data.features))throw new Error(d?.referenceIndex==="invalid"?"Reference index could not be verified. Check Health.":d?.error||"HTTP "+r.status);
-          retryAt=0;retries=0;
+          if(!r.ok||!d?.ok||d?.data?.type!=="FeatureCollection"||!Array.isArray(d.data.features))throw new Error(d?.referenceIndex==="invalid"?"Reference index could not be verified. Check Health.":d?.mapping==="error"?"Mapping engine could not complete. Check Health.":d?.error||"HTTP "+r.status);
+          retryAt=0;retries=0;pendingMapping=false;pendingProgress='';
           map.getSource(SOURCE)?.setData(d.data);
           displayed=true;
           setLoading(false);
           const skipped=Number(d.schedule?.outside||d.schedule?.outsideSchedule||0);
           const unknown=Number(d.schedule?.unknown||0);
           const stale=d.dataStatus&&d.dataStatus.ready!==true;
-          setStatus(stale?"NOTAM NOT CURRENT":"NOTAM",Boolean(stale));
+          setStatus(stale?"NOTAM NOT CURRENT":d.truncated?"NOTAM PARTIAL":"NOTAM",Boolean(stale||d.truncated));
           renderCoverage(d);
           if(skipped>0||unknown>0){
             const base=note()?.textContent||"";

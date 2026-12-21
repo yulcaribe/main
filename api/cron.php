@@ -1055,6 +1055,7 @@ function nmsStateIssues(array $state): array {
     $diagError=trim((string)($state['geometryDiagnostics']['error']??''));
     if($diagError!=='')$issues[]=['type'=>'geometry-diagnostics','severity'=>'warning','summary'=>$diagError,'details'=>[]];
     if(($state['referenceIndex']['status']??null)==='error'&&!empty($state['referenceIndex']['error']))$issues[]=['type'=>'reference-index','severity'=>'error','summary'=>$state['referenceIndex']['error'],'details'=>[]];
+    if(($state['mapping']['status']??null)==='error'&&!empty($state['mapping']['error']))$issues[]=['type'=>'mapping','severity'=>'error','summary'=>$state['mapping']['error'],'details'=>[]];
     foreach($issues as&$issue){$issue['firstAt']=$now;$issue['lastAt']=$now;$issue['occurrences']=1;$issue['lastRunId']=$state['runId']??null;$basis=[$issue['type'],$issue['summary'],$issue['details']];$issue['fingerprint']=hash('sha256',json_encode($basis,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)?:serialize($basis));}unset($issue);
     return$issues;
 }
@@ -1075,6 +1076,7 @@ function nmsCronWriteState(string $environment,array $state): void {
     if(!isset($state['requestId'])&&isset($GLOBALS['nmsRequestId']))$state['requestId']=$GLOBALS['nmsRequestId'];
     $state['recentIssues']=nmsMergeRecentIssues(is_array($old)?(array)($old['recentIssues']??[]):[],nmsStateIssues($state));
     if(!isset($state['referenceIndex'])&&is_array($old['referenceIndex']??null))$state['referenceIndex']=$old['referenceIndex'];
+    if(!isset($state['mapping'])&&is_array($old['mapping']??null))$state['mapping']=$old['mapping'];
     ycRuntimeWriteJson($path,$state);
 }
 function nmsCronResultSummary(array$result):array{
@@ -1115,6 +1117,7 @@ $pdo=null;$mode='blocked';
 try{
     if($environment!=='production')throw new RuntimeException('Automatic NMS cron is enabled only for production.');
     ycRuntimeMigrateLegacy();
+    ycRemoveRetiredNotamCache();
     $GLOBALS['nmsCacheCleanup']=nmsCleanupTransientCaches();
     $pdo=nmsDb();$sync=nmsSyncState($pdo,$environment);
     // Initialize before replacing the legacy cron heartbeat; preserve recent failed bulk attempts.
@@ -1178,6 +1181,26 @@ try{
             $message=nmsSafeError($e->getMessage());
             $final['referenceIndex']=['status'=>'error','attemptedAt'=>gmdate('c'),'error'=>$message];
             try{nmsCronLog('WARNING: NOTAM reference index: '.$message);}catch(Throwable){error_log('[notam-index] '.$message);}
+        }
+    }
+    // Prepare a bounded batch after the existing FAA sync and reference index.
+    // Publish BUILDING before any derived writes; only a completed, matching revision is served.
+    if(($ok&&(!array_key_exists('complete',$result)||$result['complete']===true))||($waiting&&$mode==='delta'&&$checkpoint===null)){
+        $mappingSync=nmsSyncState($pdo,$environment);
+        if(!empty($mappingSync['last_full_load'])){
+            $previousMapping=ycReadNmsState($environment)['mapping']??[];
+            $building=is_array($previousMapping)?$previousMapping:[];
+            unset($building['error']);
+            $building['status']='building';$building['algorithm']=YC_NOTAM_MAP_ALGORITHM;
+            $running=['ok'=>null,'mode'=>$mode,'phase'=>'mapping','running'=>true,'complete'=>$final['complete'],'mapping'=>$building];
+            if(isset($final['referenceIndex']))$running['referenceIndex']=$final['referenceIndex'];
+            try{
+                nmsCronWriteState($environment,$running);
+                $final['mapping']=notamMapBuild($pdo,$mappingSync);
+            }catch(Throwable $e){
+                $message=nmsSafeError($e->getMessage());
+                $final['mapping']=['status'=>'error','algorithm'=>YC_NOTAM_MAP_ALGORITHM,'attemptedAt'=>gmdate('c'),'error'=>$message];
+            }
         }
     }
     nmsCronWriteState($environment,$final);

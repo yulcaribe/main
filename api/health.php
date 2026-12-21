@@ -212,6 +212,10 @@ function nmsLocal(PDO $db,string $environment,bool $includeCounts=true):array{
     }
     if($indexReason!==null){$index['status']='pending';$index['pendingReason']=$indexReason;}
     $cronState['referenceIndex']=$index;
+    $mapping=is_array($cronState['mapping']??null)?$cronState['mapping']:[];
+    if(($mapping['status']??null)==='ready'&&(!$hasBaseline||$initializing||($mapping['algorithm']??null)!==YC_NOTAM_MAP_ALGORITHM||($mapping['revision']??null)!==ycNotamDataRevision($state)))$mapping['status']='pending';
+    if(!isset($mapping['status']))$mapping['status']='pending';
+    $cronState['mapping']=$mapping;
     $cronStamp=isset($cronState['updatedAt'])?strtotime((string)$cronState['updatedAt']):false;
     $cronAge=$cronStamp===false?null:max(0,time()-$cronStamp);
     if($environment!=='production'||$stateReadError!==null||$rateLimit['error']!==null)$syncHealth='error';

@@ -382,7 +382,9 @@ function notamReferenceKey(array $row,string $type): ?string {
 }
 function notamIssued(array $row): ?int {
     $raw=json_decode((string)($row['raw_json']??''),true);
-    $issued=$raw['properties']['coreNOTAMData']['notam']['issued']??null;
+    return notamIssuedValue($raw['properties']['coreNOTAMData']['notam']['issued']??null);
+}
+function notamIssuedValue(mixed $issued): ?int {
     if(!is_string($issued)||!preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/D',$issued))return null;
     try{$d=new DateTimeImmutable($issued);if(DateTimeImmutable::getLastErrors()!==false)return null;return $d->getTimestamp();}catch(Throwable){return null;}
 }
@@ -397,20 +399,37 @@ function referenceChronologyIssued(array $event,array $target,?int $issued,?int 
     }
     return $targetYear<=$eventYear;
 }
-function referencedFdcGeometry(PDO $pdo,array $row,string $environment,DateTimeImmutable $at): ?array {
-    if(!preg_match('/\bSEE\s+FDC\s+([0-9]\/\d{4})\b/i',(string)($row['notam_text']??''),$m))return null;
-    $issued=notamIssued($row);if($issued===null||$issued>$at->getTimestamp())return null;
-    $q=$pdo->prepare("SELECT nms_id,number,year,notam_type,account_id,notam_text,raw_json,effective_start,effective_end,effective_end_raw,status,ST_AsGeoJSON(geometry,6) geometry FROM notams WHERE source='FAA_NMS' AND environment=:environment AND UPPER(COALESCE(number,''))=:reference LIMIT 3");
-    $q->execute(['environment'=>$environment,'reference'=>$m[1]]);$matches=$q->fetchAll();
-    if(count($matches)!==1)return null;$target=$matches[0];$targetIssued=notamIssued($target);
-    if($targetIssued===null||$targetIssued>$issued||gmdate('y',$targetIssued)%10!==(int)$m[1][0]||strtoupper((string)($target['notam_type']??''))==='C'||($target['status']??'')==='cancelled')return null;
-    // FDC is an explicit national accountability, not an inferred country/airport.
-    if(strtoupper(trim((string)($target['account_id']??'')))!=='FDC'&&!preg_match('/^\s*!?FDC\s+'.preg_quote($m[1],'/').'\b/i',(string)($target['notam_text']??'')))return null;
+function notamFdcReferenceKey(array $row): ?string {
+    preg_match_all('/\bSEE\s+FDC\s+([0-9]\/\d{4})\b/i',(string)($row['notam_text']??''),$matches);
+    $refs=array_values(array_unique($matches[1]??[]));
+    return count($refs)===1?$refs[0]:null;
+}
+// Verify identity and source provenance independently of the display UTC.
+function notamVerifiedFdcTarget(array $row,array $target,string $reference): ?array {
+    if((string)($row['nms_id']??'')===(string)($target['nms_id']??''))return null;
+    $issued=notamIssued($row);$targetIssued=notamIssued($target);
+    if($issued===null||$targetIssued===null||$targetIssued>$issued||((int)gmdate('y',$targetIssued))%10!==(int)$reference[0]||strtoupper((string)($target['notam_type']??''))==='C'||($target['status']??'')==='cancelled')return null;
+    if(strtoupper(trim((string)($target['account_id']??'')))!=='FDC'&&!preg_match('/^\s*!?FDC\s+'.preg_quote($reference,'/').'\b/i',(string)($target['notam_text']??'')))return null;
     $year=(int)($target['year']??-1);if($year!==(int)gmdate('Y',$targetIssued)&&$year!==(int)gmdate('y',$targetIssued))return null;
-    $start=empty($target['effective_start'])?false:strtotime((string)$target['effective_start'].' UTC');$end=empty($target['effective_end'])?false:strtotime((string)$target['effective_end'].' UTC');
-    if(!$start||$start>$at->getTimestamp()||($end!==false&&$end<$at->getTimestamp())||(!$end&&strtoupper((string)($target['effective_end_raw']??''))!=='PERM'))return null;
+    $start=empty($target['effective_start'])?false:strtotime((string)$target['effective_start'].' UTC');
+    $end=empty($target['effective_end'])?false:strtotime((string)$target['effective_end'].' UTC');
+    if($start===false||($end!==false&&$end<$start)||($end===false&&strtoupper((string)($target['effective_end_raw']??''))!=='PERM'))return null;
     $g=json_decode((string)($target['geometry']??''),true);$raw=json_decode((string)($target['raw_json']??''),true);$fresh=$raw['geometry']??null;
-    return is_array($g)&&is_array($fresh)&&validGeoJson($fresh)?normalizeGeometry($g):null;
+    if(!is_array($g)||!is_array($fresh)||!validGeoJson($fresh))return null;
+    $geometry=normalizeGeometry($g);
+    return $geometry===null?null:['geometry'=>$geometry,'targetId'=>(string)$target['nms_id'],'issued'=>$issued,'start'=>$start,'end'=>$end===false?null:$end];
+}
+function notamFdcAt(array $verified,int $when): bool {
+    return $verified['issued']<=$when&&$verified['start']<=$when&&($verified['end']===null||$verified['end']>=$when);
+}
+// Existing ingestion diagnostics use the same verification as the prepared mapping engine.
+function referencedFdcGeometry(PDO $pdo,array $row,string $environment,DateTimeImmutable $at): ?array {
+    $reference=notamFdcReferenceKey($row);if($reference===null)return null;
+    $q=$pdo->prepare("SELECT nms_id,number,year,notam_type,account_id,notam_text,raw_json,effective_start,effective_end,effective_end_raw,status,ST_AsGeoJSON(geometry,6) geometry FROM notams WHERE source='FAA_NMS' AND environment=:environment AND UPPER(COALESCE(number,''))=:reference LIMIT 3");
+    $q->execute(['environment'=>$environment,'reference'=>$reference]);$matches=$q->fetchAll();
+    if(count($matches)!==1)return null;
+    $verified=notamVerifiedFdcTarget($row,$matches[0],$reference);
+    return $verified!==null&&notamFdcAt($verified,$at->getTimestamp())?$verified['geometry']:null;
 }
 
 // Publisher identity must be explicit provider metadata, never inferred from an airport/FIR/account.
@@ -603,13 +622,6 @@ function referenceBundle(PDO $pdo,DateTimeImmutable $at): array {
     $cachedPdo=$pdo;$cachedAt=$time;
     return $cached;
 }
-function replacementIndex(PDO $pdo,DateTimeImmutable $at): array { return referenceBundle($pdo,$at)['replacement']; }
-function cancellationIndex(PDO $pdo,DateTimeImmutable $at): array { return referenceBundle($pdo,$at)['cancellation']; }
-function referenceSummary(PDO $pdo,DateTimeImmutable $at): array {
-    $summary=referenceBundle($pdo,$at)['diagnostics'];unset($summary['items']);
-    return ['scope'=>'dataset']+$summary;
-}
-
 function addIndexExclusion(array $index, array &$where, array &$params, string $prefix): void {
     if (!$index) return;
     $holders=[]; $i=0;
@@ -953,35 +965,87 @@ function explicitGeometry(array $row): ?array {$polygon=explicitPolygon($row); i
 function normalizeGeometry(array $geometry): ?array {if(!validGeoJson($geometry))return null;$type=(string)($geometry['type'] ?? '');if ($type!=='GeometryCollection') return $type!=='' ? $geometry : null;$items=$geometry['geometries'] ?? null;if (!is_array($items) || !$items) return null;$points=[];$lines=[];$polygons=[];foreach ($items as $item) {if (!is_array($item)) continue;$g=normalizeGeometry($item); if ($g===null) continue;$t=(string)($g['type'] ?? ''); $c=$g['coordinates'] ?? null;if ($t==='Point' && is_array($c)) $points[]=$c;elseif ($t==='MultiPoint' && is_array($c)) foreach($c as $p) if(is_array($p))$points[]=$p;elseif ($t==='LineString' && is_array($c)) $lines[]=$c;elseif ($t==='MultiLineString' && is_array($c)) foreach($c as $line) if(is_array($line))$lines[]=$line;elseif ($t==='Polygon' && is_array($c)) $polygons[]=$c;elseif ($t==='MultiPolygon' && is_array($c)) foreach($c as $poly) if(is_array($poly))$polygons[]=$poly;}if ($polygons) return count($polygons)===1 ? ['type'=>'Polygon','coordinates'=>$polygons[0]] : ['type'=>'MultiPolygon','coordinates'=>$polygons];if ($lines) return count($lines)===1 ? ['type'=>'LineString','coordinates'=>$lines[0]] : ['type'=>'MultiLineString','coordinates'=>$lines];if ($points) return count($points)===1 ? ['type'=>'Point','coordinates'=>$points[0]] : ['type'=>'MultiPoint','coordinates'=>$points];return null;}
 function pointRenderable(array $row, string $source, array $semantic): bool {if (($semantic['semantic_class'] ?? '')==='OBSTACLE') return true;$scope=strtoupper((string)($row['scope'] ?? ''));return in_array($source,['airport-location','faa-geometry','referenced-notam'],true) && str_contains($scope,'A');}
 function category(array $semantic): string {return match ($semantic['semantic_class'] ?? 'OTHER') {'RESTRICTED_AIRSPACE','AERIAL_SURVEY','EXERCISE','AIR_REFUELING','FIRING','AERIAL_SPORT_ACTIVITY','CONTROLLED_AIRSPACE'=>'AIRSPACE','UAV_ACTIVITY'=>'UAV','OBSTACLE'=>'OBSTACLE','RUNWAY'=>'RWY',default=>'GENERAL'};}
-function feature(array $row, ?array $activity = null): ?array {$geometry=is_array($row['geometry'] ?? null) ? $row['geometry'] : json_decode((string)($row['geometry'] ?? ''),true);if (!is_array($geometry)) return null;$geometry=normalizeGeometry($geometry); if ($geometry===null) return null;$source=(string)($row['geometry_source'] ?? 'faa-geometry');$semantic=semantic($row);$explicit=null;$type=(string)($geometry['type'] ?? '');if (in_array($type,['Point','MultiPoint'],true)) {$explicit=explicitGeometry($row);if ($explicit!==null) {$geometry=$explicit['geometry'];$source=$explicit['source'];$type=(string)$geometry['type'];} else {if (($semantic['semantic_class'] ?? '')==='OBSTACLE') {$coords=extractCoordinates((string)($row['notam_text'] ?? ''),true);if ($coords) {$geometry=['type'=>'Point','coordinates'=>[(float)$coords[0][0],(float)$coords[0][1]]];$source='e-text-point';$type='Point';}}if (!pointRenderable($row,$source,$semantic)) return null;}}$renderType=match($type) {'Polygon','MultiPolygon'=>$explicit['render_type'] ?? 'AREA','LineString','MultiLineString'=>'LINE','Point','MultiPoint'=>$source==='airport-location' ? 'ENTITY' : 'POINT',default=>'NONE'};$accuracy=match($source) {'faa-geometry'=>'authoritative FAA geometry','e-text-polygon'=>'explicit NOTAM boundary','e-text-circle'=>'explicit NOTAM circle','e-text-corridor'=>'explicit NOTAM corridor','e-text-point'=>'explicit NOTAM point','qline-coordinate'=>'coordinate point fallback','airport-location'=>'airport entity location','referenced-notam'=>'referenced FAA NOTAM geometry',default=>'derived'};return ['type'=>'Feature','id'=>'n-' . (string)$row['nms_id'],'geometry'=>$geometry,'properties'=>['layer'=>'notam','nms_id'=>(string)$row['nms_id'],'ident'=>ident($row),'classification'=>$row['classification'] ?? null,'location'=>$row['location'] ?? null,'icao_location'=>$row['icao_location'] ?? null,'selection_code'=>$row['selection_code'] ?? null,'effective_start'=>$row['effective_start'] ?? null,'effective_end'=>$row['effective_end'] ?? null,'effective_end_raw'=>$row['effective_end_raw'] ?? null,'estimated_end'=>estimatedEnd($row),'schedule'=>$row['schedule'] ?? null,'schedule_state'=>$activity['state'] ?? null,'schedule_parsed'=>$activity['parsed'] ?? null,'lower_limit'=>$row['lower_limit'] ?? null,'upper_limit'=>$row['upper_limit'] ?? null,'qline_radius_nm'=>isset($row['radius_nm']) && is_numeric((string)$row['radius_nm']) ? (float)$row['radius_nm'] : null,'explicit_radius_nm'=>$explicit['explicit_radius_nm'] ?? null,'q_subject'=>$semantic['q_subject'],'semantic_class'=>$semantic['semantic_class'],'display_group'=>$semantic['display_group'],'category'=>category($semantic),'map_render_type'=>$renderType,'geometry_source'=>$source,'geometry_accuracy'=>$accuracy]];}
-function fingerprint(array $feature): string {$p=$feature['properties'] ?? [];return hash('sha256',json_encode([$p['ident'] ?? '',$p['effective_start'] ?? '',$p['effective_end_raw'] ?? ($p['effective_end'] ?? ''),$feature['geometry'] ?? null],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES));}
-function bboxSql(float $west,float $south,float $east,float $north,array &$params): string {if ($west <= $east) {$params['bbox']=sprintf('POLYGON((%.8F %.8F,%.8F %.8F,%.8F %.8F,%.8F %.8F,%.8F %.8F))',$west,$south,$east,$south,$east,$north,$west,$north,$west,$south);return 'MBRIntersects(n.geometry,ST_GeomFromText(:bbox))';}$params['bbox1']=sprintf('POLYGON((%.8F %.8F,180 %.8F,180 %.8F,%.8F %.8F,%.8F %.8F))',$west,$south,$south,$north,$west,$north,$west,$south);$params['bbox2']=sprintf('POLYGON((-180 %.8F,%.8F %.8F,%.8F %.8F,-180 %.8F,-180 %.8F))',$south,$east,$south,$east,$north,$north,$south);return '(MBRIntersects(n.geometry,ST_GeomFromText(:bbox1)) OR MBRIntersects(n.geometry,ST_GeomFromText(:bbox2)))';}
-function validWhere(): string {return "n.source='FAA_NMS' AND n.environment='production' AND UPPER(COALESCE(n.notam_type,''))<>'C' AND (n.effective_start IS NULL OR n.effective_start<=:at_start) AND (UPPER(COALESCE(n.effective_end_raw,''))='PERM' OR n.effective_end IS NULL OR n.effective_end>=:at_end)";}
-function addFeature(array $row,array &$features,array &$seenIds,array &$seenFeatures,DateTimeImmutable $at,array $replacementIndex,array $cancellationIndex,array &$mapStats): void {$id=(string)($row['nms_id'] ?? '');if ($id!=='' && (isset($seenIds[$id]) || isset($replacementIndex[$id]) || isset($cancellationIndex[$id]))) return;if (temporalState($row,$at,$replacementIndex,$cancellationIndex)!=='valid') return;$activity=scheduleActivity($row,$at);if ($activity['active'] === false) { $mapStats['outsideSchedule']++; return; }if ($activity['active'] === null) $mapStats['scheduleUnknown']++;$f=feature($row,$activity); if ($f===null) return;$hash=fingerprint($f); if(isset($seenFeatures[$hash]))return;if($id!=='')$seenIds[$id]=true; $seenFeatures[$hash]=true; $features[]=$f;}
-
-function geometryDiagnosticIds(string $bucket): array {
-    $state=ycReadNmsState('production');if(!is_array($state))return[];
-    $items=$state['geometryDiagnostics'][$bucket]??[];if(!is_array($items))return[];$ids=[];
-    foreach($items as$item){if(!is_array($item))continue;$id=trim((string)($item['nmsId']??''));if($id!==''&&strlen($id)<=150)$ids[$id]=true;}
-    return array_keys($ids);
+function notamFeaturePayload(array $row,array $geometry,array $meta,?array $activity=null): array {
+    return ['type'=>'Feature','id'=>'n-'.(string)$row['nms_id'],'geometry'=>$geometry,'properties'=>[
+        'layer'=>'notam','nms_id'=>(string)$row['nms_id'],'ident'=>ident($row),
+        'classification'=>$row['classification']??null,'location'=>$row['location']??null,'icao_location'=>$row['icao_location']??null,'selection_code'=>$row['selection_code']??null,
+        'effective_start'=>$row['effective_start']??null,'effective_end'=>$row['effective_end']??null,'effective_end_raw'=>$row['effective_end_raw']??null,'estimated_end'=>estimatedEnd($row),
+        'schedule'=>$row['schedule']??null,'schedule_state'=>$activity['state']??null,'schedule_parsed'=>$activity['parsed']??null,
+        'lower_limit'=>$row['lower_limit']??null,'upper_limit'=>$row['upper_limit']??null,
+        'qline_radius_nm'=>isset($row['radius_nm'])&&is_numeric((string)$row['radius_nm'])?(float)$row['radius_nm']:null,
+        'explicit_radius_nm'=>isset($meta['explicit_radius_nm'])?(float)$meta['explicit_radius_nm']:null,
+        'q_subject'=>$meta['q_subject']??'','semantic_class'=>$meta['semantic_class']??'OTHER','display_group'=>$meta['display_group']??'OTHER','category'=>$meta['category']??'GENERAL',
+        'map_render_type'=>$meta['map_render_type']??'NONE','geometry_source'=>$meta['geometry_source']??null,'geometry_accuracy'=>$meta['geometry_accuracy']??null
+    ]];
 }
-function geometryBounds(array $geometry): ?array {$minLon=INF;$maxLon=-INF;$minLat=INF;$maxLat=-INF;$walk=function(mixed$node)use(&$walk,&$minLon,&$maxLon,&$minLat,&$maxLat):void{if(!is_array($node))return;if(count($node)>=2&&is_numeric($node[0]??null)&&is_numeric($node[1]??null)){$lon=(float)$node[0];$lat=(float)$node[1];if(is_finite($lon)&&is_finite($lat)){$minLon=min($minLon,$lon);$maxLon=max($maxLon,$lon);$minLat=min($minLat,$lat);$maxLat=max($maxLat,$lat);}return;}foreach($node as$child)$walk($child);};$walk($geometry['coordinates']??null);return is_finite($minLon)&&is_finite($minLat)?[$minLon,$minLat,$maxLon,$maxLat]:null;}
-function geometryInView(array $geometry,float$west,float$south,float$east,float$north):bool{$b=geometryBounds($geometry);if($b===null)return false;[$minLon,$minLat,$maxLon,$maxLat]=$b;if($maxLat<$south||$minLat>$north)return false;return$west<=$east?($maxLon>=$west&&$minLon<=$east):($maxLon>=$west||$minLon<=$east);}
+function feature(array $row, ?array $activity = null): ?array {$geometry=is_array($row['geometry'] ?? null) ? $row['geometry'] : json_decode((string)($row['geometry'] ?? ''),true);if (!is_array($geometry)) return null;$geometry=normalizeGeometry($geometry); if ($geometry===null) return null;$source=(string)($row['geometry_source'] ?? 'faa-geometry');$semantic=semantic($row);$explicit=null;$type=(string)($geometry['type'] ?? '');if (in_array($type,['Point','MultiPoint'],true)) {$explicit=explicitGeometry($row);if ($explicit!==null) {$geometry=$explicit['geometry'];$source=$explicit['source'];$type=(string)$geometry['type'];} else {if (($semantic['semantic_class'] ?? '')==='OBSTACLE') {$coords=extractCoordinates((string)($row['notam_text'] ?? ''),true);if ($coords) {$geometry=['type'=>'Point','coordinates'=>[(float)$coords[0][0],(float)$coords[0][1]]];$source='e-text-point';$type='Point';}}if (!pointRenderable($row,$source,$semantic)) return null;}}$renderType=match($type) {'Polygon','MultiPolygon'=>$explicit['render_type'] ?? 'AREA','LineString','MultiLineString'=>'LINE','Point','MultiPoint'=>$source==='airport-location' ? 'ENTITY' : 'POINT',default=>'NONE'};$accuracy=match($source) {'faa-geometry'=>'authoritative FAA geometry','e-text-polygon'=>'explicit NOTAM boundary','e-text-circle'=>'explicit NOTAM circle','e-text-corridor'=>'explicit NOTAM corridor','e-text-point'=>'explicit NOTAM point','qline-coordinate'=>'coordinate point fallback','airport-location'=>'airport entity location','referenced-notam'=>'referenced FAA NOTAM geometry',default=>'derived'};return notamFeaturePayload($row,$geometry,$semantic+['category'=>category($semantic),'map_render_type'=>$renderType,'geometry_source'=>$source,'geometry_accuracy'=>$accuracy,'explicit_radius_nm'=>$explicit['explicit_radius_nm']??null],$activity);}
+function fingerprint(array $feature): string {$p=$feature['properties'] ?? [];return hash('sha256',json_encode([$p['ident'] ?? '',$p['effective_start'] ?? '',$p['effective_end_raw'] ?? ($p['effective_end'] ?? ''),$feature['geometry'] ?? null],JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES));}
+function bboxSql(float $west,float $south,float $east,float $north,array &$params): string {if ($west <= $east) {$params['bbox']=sprintf('POLYGON((%.8F %.8F,%.8F %.8F,%.8F %.8F,%.8F %.8F,%.8F %.8F))',$west,$south,$east,$south,$east,$north,$west,$north,$west,$south);return 'MBRIntersects(m.geometry,ST_GeomFromText(:bbox))';}$params['bbox1']=sprintf('POLYGON((%.8F %.8F,180 %.8F,180 %.8F,%.8F %.8F,%.8F %.8F))',$west,$south,$south,$north,$west,$north,$west,$south);$params['bbox2']=sprintf('POLYGON((-180 %.8F,%.8F %.8F,%.8F %.8F,-180 %.8F,-180 %.8F))',$south,$east,$south,$east,$north,$north,$south);return '(MBRIntersects(m.geometry,ST_GeomFromText(:bbox1)) OR MBRIntersects(m.geometry,ST_GeomFromText(:bbox2)))';}
+function validWhere(): string {return "n.source='FAA_NMS' AND n.environment='production' AND UPPER(COALESCE(n.notam_type,''))<>'C' AND (n.effective_start IS NULL OR n.effective_start<=:at_start) AND (UPPER(COALESCE(n.effective_end_raw,''))='PERM' OR n.effective_end IS NULL OR n.effective_end>=:at_end)";}
+define('YC_NOTAM_MAPPING_INTERNAL',true);
+require_once __DIR__.'/notam_mapping.php';
 
 function mapAction(PDO $pdo): never {
-    foreach (['west','south','east','north'] as $key) if (!is_numeric($_GET[$key] ?? null)) out(400,['ok'=>false,'error'=>'bbox gerekli.']);
-    $zoom=(int)boundedNumber('z',0,24,5);$west=normalizeLon(boundedNumber('west',-1080,1080)); $east=normalizeLon(boundedNumber('east',-1080,1080));$south=max(-85.0,min(85.0,boundedNumber('south',-90,90))); $north=max(-85.0,min(85.0,boundedNumber('north',-90,90)));if($south>$north)[$south,$north]=[$north,$south];$at=utc($_GET['at'] ?? '');
-    if($zoom<4) out(200,['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'data'=>['type'=>'FeatureCollection','features'=>[]],'counts'=>['notam'=>0],'truncated'=>false,'schedule'=>['outside'=>0,'unknown'=>0]]);
-    listReadSnapshot($pdo);$sync=listSyncInfo($pdo);$coverage=coverageInfo($pdo,$at);
-    header('Cache-Control: no-store, max-age=0');
-    $time=$at->format('Y-m-d H:i:s');$features=[];$seenIds=[];$seenFeatures=[];$truncated=false;$bundle=listReferenceBundle($pdo,$at,$sync);$replacementIndex=$bundle['replacement'];$cancellationIndex=$bundle['cancellation'];$mapStats=['outsideSchedule'=>0,'scheduleUnknown'=>0,'replaced'=>count($replacementIndex),'cancelled'=>count($cancellationIndex)];
-    $params=['at_start'=>$time,'at_end'=>$time];$bbox=bboxSql($west,$south,$east,$north,$params);$sql='SELECT '.columns(true,true).",'faa-geometry' AS geometry_source FROM notams n WHERE ".validWhere()." AND n.geometry IS NOT NULL AND $bbox ORDER BY n.effective_start DESC LIMIT 5000";$stmt=$pdo->prepare($sql); $stmt->execute($params);while($row=$stmt->fetch()) addFeature($row,$features,$seenIds,$seenFeatures,$at,$replacementIndex,$cancellationIndex,$mapStats);if($stmt->rowCount()>=5000)$truncated=true;
-    try {$ids=geometryDiagnosticIds('resolvedFallbackItems');if($ids){$holders=[];$qp=['at_start'=>$time,'at_end'=>$time];foreach(array_slice($ids,0,200)as$i=>$id){$key='gid'.$i;$holders[]=':'.$key;$qp[$key]=$id;}$q=$pdo->prepare('SELECT '.columns(true,false).',n.raw_json FROM notams n WHERE '.validWhere().' AND n.geometry IS NULL AND n.nms_id IN ('.implode(',',$holders).')');$q->execute($qp);while($row=$q->fetch()){$explicit=explicitGeometry($row);if($explicit===null||!geometryInView($explicit['geometry'],$west,$south,$east,$north))continue;$row['geometry']=$explicit['geometry'];$row['geometry_source']=$explicit['source'];addFeature($row,$features,$seenIds,$seenFeatures,$at,$replacementIndex,$cancellationIndex,$mapStats);}}}catch(Throwable$e){error_log('[notam-map-explicit] '.$e->getMessage());}
-    try {$ids=geometryDiagnosticIds('resolvedReferenceItems');if($ids){$holders=[];$qp=['at_start'=>$time,'at_end'=>$time];foreach(array_slice($ids,0,200)as$i=>$id){$key='rid'.$i;$holders[]=':'.$key;$qp[$key]=$id;}$q=$pdo->prepare('SELECT '.columns(true,false).',n.raw_json FROM notams n WHERE '.validWhere().' AND n.geometry IS NULL AND n.nms_id IN ('.implode(',',$holders).')');$q->execute($qp);while($row=$q->fetch()){$geometry=referencedFdcGeometry($pdo,$row,'production',$at);if($geometry===null||!geometryInView($geometry,$west,$south,$east,$north))continue;$row['geometry']=$geometry;$row['geometry_source']='referenced-notam';addFeature($row,$features,$seenIds,$seenFeatures,$at,$replacementIndex,$cancellationIndex,$mapStats);}}}catch(Throwable$e){error_log('[notam-map-reference] '.$e->getMessage());}
-    try {$lonWhere=$west<=$east ? 'lon BETWEEN :west AND :east' : '(lon>=:west OR lon<=:east)';$ap=$pdo->prepare("SELECT ident,lat,lon FROM nav_points WHERE kind='airport' AND lat BETWEEN :south AND :north AND $lonWhere LIMIT 2500");$ap->execute(['south'=>$south,'north'=>$north,'west'=>$west,'east'=>$east]);$airports=[];while($r=$ap->fetch()){$id=strtoupper(trim((string)$r['ident']));if($id!=='')$airports[$id]=['lon'=>(float)$r['lon'],'lat'=>(float)$r['lat']];}if($airports){foreach(array_chunk(array_keys($airports),400) as$chunk){$marks=implode(',',array_fill(0,count($chunk),'?'));$q=$pdo->prepare('SELECT '.columns(true,false).' FROM notams n WHERE '.str_replace([':at_start',':at_end'],['?','?'],validWhere())." AND n.geometry IS NULL AND (UPPER(COALESCE(n.icao_location,'')) IN ($marks) OR UPPER(COALESCE(n.location,'')) IN ($marks)) ORDER BY n.effective_start DESC LIMIT 5000");$values=[$time,$time,...$chunk,...$chunk]; $q->execute($values);while($row=$q->fetch()){$anchor=strtoupper(trim((string)($row['icao_location'] ?: $row['location']))); $point=$airports[$anchor] ?? null; if(!$point)continue;$row['geometry']=['type'=>'Point','coordinates'=>[$point['lon'],$point['lat']]]; $row['geometry_source']='airport-location';addFeature($row,$features,$seenIds,$seenFeatures,$at,$replacementIndex,$cancellationIndex,$mapStats);}}}} catch(Throwable $e){ error_log('[notam-map-airport] '.$e->getMessage()); }
-    try {$coordToken="REGEXP_SUBSTR(UPPER(COALESCE(n.coordinates_raw,'')),'([0-9]{6}[NS][0-9]{7}[EW]|[0-9]{4}[NS][0-9]{5}[EW])')";$lonWhere=$west<=$east ? 'q.lon BETWEEN :west AND :east' : '(q.lon>=:west OR q.lon<=:east)';$sql='SELECT q.* FROM (SELECT p.*,CASE WHEN LENGTH(p.coord_token)=11 THEN (CAST(SUBSTRING(p.coord_token,1,2) AS DECIMAL(10,6))+CAST(SUBSTRING(p.coord_token,3,2) AS DECIMAL(10,6))/60)*IF(SUBSTRING(p.coord_token,5,1)=\'S\',-1,1) WHEN LENGTH(p.coord_token)=15 THEN (CAST(SUBSTRING(p.coord_token,1,2) AS DECIMAL(10,6))+CAST(SUBSTRING(p.coord_token,3,2) AS DECIMAL(10,6))/60+CAST(SUBSTRING(p.coord_token,5,2) AS DECIMAL(10,6))/3600)*IF(SUBSTRING(p.coord_token,7,1)=\'S\',-1,1) END lat,CASE WHEN LENGTH(p.coord_token)=11 THEN (CAST(SUBSTRING(p.coord_token,6,3) AS DECIMAL(10,6))+CAST(SUBSTRING(p.coord_token,9,2) AS DECIMAL(10,6))/60)*IF(SUBSTRING(p.coord_token,11,1)=\'W\',-1,1) WHEN LENGTH(p.coord_token)=15 THEN (CAST(SUBSTRING(p.coord_token,8,3) AS DECIMAL(10,6))+CAST(SUBSTRING(p.coord_token,11,2) AS DECIMAL(10,6))/60+CAST(SUBSTRING(p.coord_token,13,2) AS DECIMAL(10,6))/3600)*IF(SUBSTRING(p.coord_token,15,1)=\'W\',-1,1) END lon FROM (SELECT '.columns(true,false).','.$coordToken.' coord_token FROM notams n WHERE '.validWhere().' AND n.geometry IS NULL) p WHERE p.coord_token IS NOT NULL AND p.coord_token<>\'\') q WHERE q.lat BETWEEN :south AND :north AND '.$lonWhere.' ORDER BY q.effective_start DESC LIMIT 5000';$q=$pdo->prepare($sql);$q->execute(['at_start'=>$time,'at_end'=>$time,'south'=>$south,'north'=>$north,'west'=>$west,'east'=>$east]);while($row=$q->fetch()){$row['geometry']=['type'=>'Point','coordinates'=>[(float)$row['lon'],(float)$row['lat']]];$row['geometry_source']='qline-coordinate';addFeature($row,$features,$seenIds,$seenFeatures,$at,$replacementIndex,$cancellationIndex,$mapStats);}} catch(Throwable $e){ error_log('[notam-map-qline] '.$e->getMessage()); }
-    if(count($features)>=5000)$truncated=true;
-    out(200,['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','atUtc'=>$at->format('c'),'coverage'=>$coverage,'dataStatus'=>['status'=>$sync['status'],'ready'=>$sync['ready'],'lastSuccessfulSyncUtc'=>$sync['lastSuccessfulSyncUtc']],'referenceResolution'=>listReferenceSummary($bundle),'data'=>['type'=>'FeatureCollection','features'=>$features],'counts'=>['notam'=>count($features)],'total'=>count($features),'truncated'=>$truncated,'schedule'=>['outside'=>$mapStats['outsideSchedule'],'unknown'=>$mapStats['scheduleUnknown']],'temporal'=>['replaced'=>$mapStats['replaced'],'cancelled'=>$mapStats['cancelled']]]);
+    $started=microtime(true);
+    foreach(['west','south','east','north'] as $key)if(!is_numeric($_GET[$key]??null))out(400,['ok'=>false,'error'=>'bbox gerekli.']);
+    $zoom=(int)boundedNumber('z',0,24,5);
+    $west=normalizeLon(boundedNumber('west',-1080,1080));$east=normalizeLon(boundedNumber('east',-1080,1080));
+    $south=max(-85.0,min(85.0,boundedNumber('south',-90,90)));$north=max(-85.0,min(85.0,boundedNumber('north',-90,90)));
+    if($south>$north)[$south,$north]=[$north,$south];
+    $at=utc($_GET['at']??'');
+    if($zoom<4)out(200,['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','atUtc'=>$at->format('c'),'coverage'=>coverageInfo($pdo,$at),'data'=>['type'=>'FeatureCollection','features'=>[]],'counts'=>['notam'=>0],'truncated'=>false,'schedule'=>['outside'=>0,'unknown'=>0]]);
+    // Capture publication BEFORE opening the DB snapshot, then recheck generation after the snapshot starts.
+    // A ready file published after the first read must not bless an older, incomplete database snapshot.
+    $publication=ycReadNmsState('production')['mapping']??[];
+    listReadSnapshot($pdo);$sync=listSyncInfo($pdo);
+    $bundle=listReferenceBundle($pdo,$at,$sync);
+    $current=ycReadNmsState('production')['mapping']??[];
+    if(!notamMapPublished($publication,$current,$sync)){
+        $failed=($current['status']??null)==='error';
+        header('Retry-After: 30');
+        out(503,['ok'=>false,'mapping'=>$failed?'error':'pending','processed'=>(int)($current['processed']??0),'total'=>(int)($current['total']??0),'error'=>$failed?'Mapping engine could not complete. Check Health.':'NOTAM mapping is being prepared.']);
+    }
+    $coverage=coverageInfo($pdo,$at);$time=$at->format('Y-m-d H:i:s');
+    $params=['at_start'=>$time,'at_end'=>$time,'algorithm'=>YC_NOTAM_MAP_ALGORITHM];
+    $bbox=bboxSql($west,$south,$east,$north,$params);
+    $sql='SELECT n.nms_id,n.series,n.number,n.year,n.notam_type,n.classification,n.location,n.icao_location,n.selection_code,n.effective_start,n.effective_end,n.effective_end_raw,n.estimated,n.schedule,n.lower_limit,n.upper_limit,n.radius_nm,ST_AsGeoJSON(m.geometry,6) AS prepared_geometry,m.geometry_source,m.geometry_accuracy,m.semantic_class,m.display_group,m.category,m.q_subject,m.map_render_type,m.explicit_radius_nm,m.reference_nms_id,
+        r.nms_id AS target_id,r.effective_start AS target_start,r.effective_end AS target_end,r.effective_end_raw AS target_end_raw,r.notam_type AS target_type,r.status AS target_status,
+        CASE WHEN m.reference_nms_id IS NOT NULL THEN CASE WHEN JSON_VALID(n.raw_json) THEN JSON_UNQUOTE(JSON_EXTRACT(n.raw_json,\'$.properties.coreNOTAMData.notam.issued\')) ELSE NULL END ELSE NULL END AS event_issued
+        FROM notam_map_geometry m FORCE INDEX (idx_geometry) STRAIGHT_JOIN notams n ON n.nms_id=m.nms_id
+        LEFT JOIN notams r ON r.nms_id=m.reference_nms_id AND r.source=\'FAA_NMS\' AND r.environment=\'production\'
+        WHERE '.validWhere().' AND m.algorithm_version=:algorithm AND m.source_updated_at=n.updated_at AND '.$bbox.' ORDER BY n.effective_start DESC,n.nms_id LIMIT 5001';
+    $queryStarted=microtime(true);$renderElapsed=0.0;
+    $features=[];$seen=[];$scanned=0;$outside=0;$unknown=0;$truncated=false;$bytes=0;
+    $memoryLimit=ini_parse_quantity((string)ini_get('memory_limit'));
+    $heapBudget=$memoryLimit>0?(int)($memoryLimit*0.60):100663296;
+    $payloadBudget=5242880;
+    $replacement=$bundle['replacement'];$cancellation=$bundle['cancellation'];
+    $rows=referenceRows($pdo,$sql,$params);
+    foreach($rows as $row){
+        $renderStarted=microtime(true);
+        try{
+            if(++$scanned>5000){$truncated=true;break;}
+            if(temporalState($row,$at,$replacement,$cancellation)!=='valid')continue;
+            if(!notamMapReferenceActive($row,$at,$replacement,$cancellation))continue;
+            $activity=scheduleActivity($row,$at);
+            if($activity['active']===false){$outside++;continue;}if($activity['active']===null)$unknown++;
+            // Bound both the JSON payload and expanded PHP coordinate arrays on shared hosting.
+            if(memory_get_usage(true)>$heapBudget||$bytes+strlen((string)$row['prepared_geometry'])>$payloadBudget){$truncated=true;break;}
+            $geometry=json_decode((string)$row['prepared_geometry'],true);
+            if(!is_array($geometry)||!isset($geometry['type'],$geometry['coordinates']))continue;
+            $feature=notamFeaturePayload($row,$geometry,$row,$activity);$hash=fingerprint($feature);
+            if(isset($seen[$hash]))continue;
+            $size=strlen(json_encode($feature,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE));
+            if($bytes+$size>$payloadBudget||memory_get_usage(true)>$heapBudget){$truncated=true;break;}
+            $bytes+=$size;$seen[$hash]=true;$features[]=$feature;
+        }finally{$renderElapsed+=microtime(true)-$renderStarted;}
+    }
+    unset($rows,$row,$geometry,$feature);
+    $totalElapsed=microtime(true)-$queryStarted;
+    header('Server-Timing: map_spatial_query;dur='.number_format(max(0,$totalElapsed-$renderElapsed)*1000,2,'.',''),false);
+    header('Server-Timing: map_results;dur='.number_format($renderElapsed*1000,2,'.',''),false);
+    notamTiming('map_total',$started);
+    out(200,['ok'=>true,'source'=>'FAA NMS','displaySource'=>'FAA.GOV NOTAM SERVICE','atUtc'=>$at->format('c'),'coverage'=>$coverage,'dataStatus'=>['status'=>$sync['status'],'ready'=>$sync['ready'],'lastSuccessfulSyncUtc'=>$sync['lastSuccessfulSyncUtc']],'referenceResolution'=>listReferenceSummary($bundle),'mapping'=>['algorithm'=>YC_NOTAM_MAP_ALGORITHM,'status'=>'ready','prepared'=>$current['rendered']??null,'unmapped'=>$current['unmapped']??null],'data'=>['type'=>'FeatureCollection','features'=>$features],'counts'=>['notam'=>count($features)],'total'=>count($features),'truncated'=>$truncated,'schedule'=>['outside'=>$outside,'unknown'=>$unknown],'temporal'=>['replaced'=>count($replacement),'cancelled'=>count($cancellation)]]);
 }
 
 if (PHP_SAPI !== 'cli') {

@@ -159,8 +159,8 @@
     const apiState=combine(Object.values(files).map(v=>v?"ok":"error").concat(["metartaf","notam","navdata","wafs","adsb"].map(k=>probeFresh?probeState(api[k]):"unknown"),liveFailures.map(()=>"error")));
     const dbState=db.ok?"ok":"error",mapState=probeFresh?combine([probeState(net.mapPage),probeState(net.mapScript),probeState(net.maplibre),probeState(net.osm),probeState(api.navdata),probeState(api.notam)]):"unknown",weatherState=probeFresh?combine([probeState(api.metartaf),probeState(api.wafs),probeState(net.wafsFeed)]):"unknown",adsbState=probeFresh?probeState(api.adsb):"unknown";
     const syncState=nmsConfig.credentialsConfigured===false?"error":local.syncHealth||"unknown";
-    const referenceIndex=cron.referenceIndex||{};
-    const notamState=syncState==="ok"&&(recentIssues.length||unresolvedGeometry||skipped||referenceIndex.status!=="ready")?"warn":syncState;
+    const referenceIndex=cron.referenceIndex||{},mapping=cron.mapping||{};
+    const notamState=syncState==="ok"&&(recentIssues.length||unresolvedGeometry||skipped||referenceIndex.status!=="ready"||mapping.status!=="ready")?"warn":syncState;
     const jobsSeverity=jobs.cron?.status||"unknown";
     const rawAge=jobs.cron?.ageSeconds,cronAge=rawAge==null?null:Number(rawAge),hasCronAge=cronAge!==null&&Number.isFinite(cronAge)&&cronAge>=0;
     const cronLastResult=cron.running?"syncing":cron.rateLimitedLocally?"waiting":cron.pausedForNextCron?"paused":cron.ok===true?"ok":cron.ok===false?"error":"unknown";
@@ -171,7 +171,7 @@
     const lastError=local.state?.last_error||(!cron.rateLimitedLocally?cron.error:null)||local.stateReadError||local.rateLimit?.error||local.countsError||cron.maintenanceWarning||null;
     const errorAt=local.state?.last_error?local.state?.updated_at:cron.updatedAt;
     const rate=local.rateLimit||{},verification=cron.checklistVerification||{};
-    const phaseLabel=({"initial-download":"Downloading snapshot","downloaded":"Preparing snapshot","validating-snapshot":"Validating SOAP/AIXM","import":"Importing snapshot","checklist":"Fetching FAA checklist","catchup":"Delta catch-up","verify":"Verifying completeness","verification-failed":"Verification failed","invalid":"Invalid snapshot","waiting-for-bulk":"Waiting for bulk limit","complete":"Complete","delta":"Delta Sync"})[cron.phase]||cron.phase||cron.mode||"—";
+    const phaseLabel=({"initial-download":"Downloading snapshot","downloaded":"Preparing snapshot","validating-snapshot":"Validating SOAP/AIXM","import":"Importing snapshot","checklist":"Fetching FAA checklist","catchup":"Delta catch-up","verify":"Verifying completeness","verification-failed":"Verification failed","invalid":"Invalid snapshot","waiting-for-bulk":"Waiting for bulk limit","complete":"Complete","delta":"Delta Sync","mapping":"Preparing NOTAM geometries"})[cron.phase]||cron.phase||cron.mode||"—";
     const waitingText=cron.rateLimitedLocally?(cron.message||"Waiting for the next permitted FAA request.")+(cron.retryAt?" Next permitted request: "+cron.retryAt:""):null;
     let syncReason=({ok:"Initial Load and the latest synchronization have been verified.",initializing:"The initial dataset is being prepared. The NOTAM list is incomplete.",recovering:"FAA data is being recovered; coverage has not yet been verified.",syncing:"Processing new NOTAM data.","not-initialized":"Initial Load has not completed. Check the scheduled NOTAM cron in cPanel.",stale:"FAA data or the cron heartbeat is stale. Do not treat the dataset as current.",delayed:"The scheduled NOTAM update is delayed.",error:"NOTAM synchronization failed; data coverage has not been verified.",waiting:"The next FAA request is blocked by the documented request interval. No new data request was sent.",unknown:"Synchronization or cron status could not be verified."})[syncState]||"Status could not be verified.";
     const overallState=combine([apiState,dbState,mapState,weatherState,adsbState,notamState,jobsSeverity]);
@@ -186,6 +186,10 @@
       ...(referenceIndex.builtAt?[row("Last completed index build (UTC)",esc(referenceIndex.builtAt))]:[]),
       ...(referenceIndex.durationMs!=null?[row("Last index build duration",esc(Number(referenceIndex.durationMs).toLocaleString("en-US")+" ms"))]:[]),
       ...(referenceIndex.status==="error"&&referenceIndex.attemptedAt?[row("Failed index build attempt (UTC)",esc(referenceIndex.attemptedAt))]:[]),
+      row("Mapping engine",esc(mapping.status==="ready"?"READY":mapping.status==="error"?"ERROR · "+(mapping.error||"Build failed"):mapping.status==="building"?"BUILDING":"PENDING · waiting for current dataset")),
+      ...(mapping.total!=null?[row("Mapping processed",esc(Number(mapping.processed||0).toLocaleString("en-US")+" / "+Number(mapping.total).toLocaleString("en-US"))),row("Prepared geometries",esc(Number(mapping.rendered||0).toLocaleString("en-US"))),row("No renderable geometry",esc(Number(mapping.unmapped||0).toLocaleString("en-US"))),row("Invalid derived geometries",esc(Number(mapping.invalid||0).toLocaleString("en-US"))),row("Rebuilt in last run",esc(Number(mapping.rebuilt||0).toLocaleString("en-US")))]:[]),
+      ...(mapping.durationMs!=null?[row("Last mapping duration",esc(Number(mapping.durationMs).toLocaleString("en-US")+" ms"))]:[]),
+      ...(mapping.updatedAt?[row("Mapping updated (UTC)",esc(mapping.updatedAt))]:[]),
       row("Data age",local.syncAgeSeconds==null?"—":esc(duration(local.syncAgeSeconds))),
       row("Cron result",esc(label(cronLastResult))),
       row("Cron heartbeat",hasCronAge?esc(label(cronFreshness)):"Not yet verified"),

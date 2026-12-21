@@ -102,6 +102,16 @@ function ycNotamDataRevision(array $state): string {
     return hash('sha256',json_encode([$state['last_full_load']??null,$state['last_successful_sync']??null,$state['last_request_id']??null,$state['updated_at']??null],JSON_THROW_ON_ERROR));
 }
 function ycNotamPreparedIndexPath(): string {return ycRuntimeStatePath('notam_reference_index_v2.json');}
+const YC_NOTAM_MAP_ALGORITHM = 'map-v1';
+function ycNotamMapLedgerPath(): string {return ycRuntimeStatePath('notam_map_ledger_v1.json');}
+// Remove only the retired v1 reference cache. Never remove live sync/limit state or logs.
+function ycRemoveRetiredNotamCache(): void {
+    foreach(array_unique([ycRuntimeStateRoot(),ycRuntimeLegacyRoot()]) as $root){
+        $dir=$root.DIRECTORY_SEPARATOR.'state';
+        $path=$dir.DIRECTORY_SEPARATOR.'notam_list_reference_v1.json';
+        if(is_dir($root)&&!is_link($root)&&is_dir($dir)&&!is_link($dir)&&is_file($path)&&!is_link($path))@unlink($path);
+    }
+}
 function ycNmsStatePath(string $environment): string {$safe=preg_replace('/[^A-Za-z0-9_.-]+/','_',$environment);return ycRuntimeStatePath('cron_state_'.$safe.'.json');}
 function ycLegacyNmsIssues(array $state): array {
     $at=trim((string)($state['updatedAt']??''));$ts=$at!==''?strtotime($at):false;if($ts===false||$ts<time()-3*86400)return[];$at=gmdate('Y-m-d\TH:i:s\Z',$ts);$items=[];
