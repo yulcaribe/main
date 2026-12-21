@@ -991,8 +991,50 @@ function nmsRunFullLoadSlice(int $limit=500,int $maxSeconds=10):array{
     }finally{if(is_resource($fh))fclose($fh);}
 }
 
-function nmsCleanupTransientCaches(): array {
+// Called only while holding the existing exclusive NMS cron lock.
+function nmsCleanupOrphanedSnapshots(string $environment,array &$result): void {
+    $dir=nmsCacheDir();
+    if(!is_dir($dir)||is_link($dir)||!is_readable($dir))return;
+    $pattern='/^(initial_'.preg_quote($environment,'/').'_[0-9]+_[0-9]+\.bin)(?:\.xml(?:\.(?:records|checklist)(?:\.tmp)?)?)?$/D';
+    $protected=[];$checkpoint=nmsFullProgressPath($environment);
+    clearstatcache(true,$checkpoint);
+    // A missing checkpoint is normal after a completed load. An unreadable or
+    // invalid checkpoint is not: leave all snapshots intact in that case.
+    if(file_exists($checkpoint)||is_link($checkpoint)){
+        if(is_link($checkpoint)||!is_file($checkpoint)){$result['error']='Snapshot cleanup skipped: unsafe initial load checkpoint.';return;}
+        $raw=@file_get_contents($checkpoint,false,null,0,1048577);
+        $state=is_string($raw)&&strlen($raw)<=1048576?json_decode($raw,true):null;
+        if(!is_array($state)||empty($state['xmlPath'])||(isset($state['environment'])&&$state['environment']!==$environment)){
+            $result['error']='Snapshot cleanup skipped: unreadable initial load checkpoint.';return;
+        }
+        foreach(['xmlPath','downloadPath','recordsPath','checklistPath'] as $key){
+            $path=$state[$key]??null;if($path===null||$path==='')continue;
+            if(!is_string($path)||dirname($path)!==$dir||!preg_match($pattern,basename($path),$m)){
+                $result['error']='Snapshot cleanup skipped: invalid initial load checkpoint path.';return;
+            }
+            // Protect the whole snapshot family, including missing or unfinished spools.
+            $protected[$m[1]]=true;
+        }
+    }
+    $cutoff=time()-86400;$started=microtime(true);$visited=0;
+    try{foreach(new DirectoryIterator($dir)as $file){
+        if($file->isDot())continue;
+        if(++$visited>10000||microtime(true)-$started>2){$result['truncated']=true;break;}
+        if(!preg_match($pattern,$file->getFilename(),$m)||isset($protected[$m[1]])||$file->isLink()||!$file->isFile()||$file->getMTime()>=$cutoff)continue;
+        $path=$file->getPathname();$fh=@fopen($path,'rb');if(!$fh)continue;
+        try{
+            if(!flock($fh,LOCK_EX|LOCK_NB))continue;
+            clearstatcache(true,$path);$stat=fstat($fh);$current=@lstat($path);
+            if(!is_array($stat)||!is_array($current)||($current['mode']&0170000)!==0100000||$current['dev']!==$stat['dev']||$current['ino']!==$stat['ino']||$current['mtime']>=$cutoff||$stat['mtime']>=$cutoff)continue;
+            if(@unlink($path)){$result['removed']++;$result['freedBytes']+=(int)$stat['size'];}
+            else $result['error']='Some retired FAA snapshot files could not be removed.';
+        }finally{flock($fh,LOCK_UN);fclose($fh);}
+    }}catch(Throwable){$result['error']='Some retired FAA snapshot files could not be cleaned.';}
+}
+
+function nmsCleanupTransientCaches(string $environment): array {
     $result=['removed'=>0,'freedBytes'=>0,'truncated'=>false,'completedAt'=>gmdate('Y-m-d\TH:i:s\Z')];
+    nmsCleanupOrphanedSnapshots($environment,$result);
     $tmp=rtrim(sys_get_temp_dir(),DIRECTORY_SEPARATOR);$started=microtime(true);$visited=0;
     $rules=[['yulcaribe_metartaf','/^(?:metar|taf)_[A-Za-z0-9_-]+\.json$/D',0],['yulcaribe_wafs_png','/^[a-f0-9]{40}\.png$/D',1800],['yulcaribe_nms','/^adsb_\d{2}\.bin$/D',1800]];
     foreach($rules as[$name,$pattern,$ttl]){
@@ -1118,7 +1160,7 @@ try{
     if($environment!=='production')throw new RuntimeException('Automatic NMS cron is enabled only for production.');
     ycRuntimeMigrateLegacy();
     ycRemoveRetiredNotamCache();
-    $GLOBALS['nmsCacheCleanup']=nmsCleanupTransientCaches();
+    $GLOBALS['nmsCacheCleanup']=nmsCleanupTransientCaches($environment);
     $pdo=nmsDb();$sync=nmsSyncState($pdo,$environment);
     // Initialize before replacing the legacy cron heartbeat; preserve recent failed bulk attempts.
     nmsInitPullGuard($pdo,$environment,$sync);
