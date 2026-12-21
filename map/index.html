@@ -12,6 +12,10 @@
   <style>
     @keyframes yc-status-spin{to{transform:rotate(360deg)}}
     .map-status .dot.loading{width:10px;height:10px;background:transparent!important;border:2px solid #555;border-top-color:#fff;animation:yc-status-spin .7s linear infinite}
+    #notam-last-query{border-left:1px solid #666;padding-left:7px;font-size:10px;font-variant-numeric:tabular-nums;color:#ddd;white-space:nowrap}
+    #notam-last-query[hidden],#notam-view-hint[hidden]{display:none!important}
+    #notam-view-hint{position:fixed;z-index:29;top:calc(max(8px,env(safe-area-inset-top)) + 84px);left:50%;transform:translateX(-50%);max-width:calc(100% - 24px);padding:10px 16px;background:#080808;border:1px solid #d9b85c;color:#ffe19a;font-size:14px;font-weight:700;text-align:center;line-height:1.4;pointer-events:none;box-shadow:0 2px 8px #0008}
+    @media(max-width:760px){#notam-view-hint{top:calc(max(6px,env(safe-area-inset-top)) + 80px);font-size:12px;padding:8px 12px}#notam-last-query{font-size:9px;padding-left:5px}}
   </style>
 </head>
 <body data-page="map">
@@ -30,7 +34,7 @@
   </header>
 
   <section class="map-status" aria-live="polite">
-    <span class="dot" id="status-dot"></span><strong id="status-text">CHARTS</strong>
+    <span class="dot" id="status-dot"></span><strong id="status-text">CHARTS</strong><time id="notam-last-query" hidden></time>
   </section>
 
   <aside class="tool-panel" id="chart-panel">
@@ -91,6 +95,7 @@
   </div>
 
   <div class="zoom-hint" id="zoom-hint">Navdata için biraz yaklaş · z5+</div>
+  <div id="notam-view-hint" role="status" aria-live="polite" hidden></div>
 
   <nav class="bottom-nav map-bottom-nav" aria-label="Ana navigasyon">
     <a href="/" data-nav="home">HOME</a><a href="/map/" data-nav="map" aria-current="page">MAP</a><a href="/notam/" data-nav="notam">NOTAM</a>
@@ -108,12 +113,12 @@
           detail.textContent='Katman motorları hazırlanıyor…';
           await Promise.all([
             load('/map/charts.js?v=1'),
-            load('/map/notam.js?v=5'),
+            load('/map/notam.js?v=6'),
             load('/map/adsb.js?v=2'),
             load('/map/wafs.js?v=1')
           ]);
           detail.textContent='Harita hazırlanıyor…';
-          await load('/map/map.js?v=10');
+          await load('/map/map.js?v=11');
         }catch(error){console.error(error);detail.textContent='Harita yüklenemedi.'}
       })();
     })();

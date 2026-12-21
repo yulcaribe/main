@@ -83,7 +83,7 @@
     document.querySelectorAll("[data-panel-target]").forEach(button=>button.classList.toggle("active",modeForPanel[button.dataset.panelTarget]===activeMode));
     Object.entries(engines).forEach(([name,engine])=>engine?.setActive?.(name===activeMode));
     const timeline=$("timeline-dock");if(timeline)timeline.classList.toggle("mode-hidden",!["notam","wafs"].includes(activeMode));
-    setStatus(activeMode==="flights"?"LIVE":activeMode.toUpperCase());
+    if(activeMode!=="notam")setStatus(activeMode==="flights"?"LIVE":activeMode.toUpperCase());
     updateZoomHint();
   }
 
